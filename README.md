@@ -228,6 +228,12 @@ stops advertising.
 
 ## License
 
-MIT: see [LICENSE](LICENSE). The Flatpak also bundles mutagen and cdrdao, which are under the
-GPL (version 2 or later, and version 2), so a copy of the Flatpak you pass on falls under the GPL's
-terms for those parts. The Flatpak manifest lists where each one's source comes from.
+Disc Design is MIT licensed: see [LICENSE](LICENSE).
+
+The Flatpak also bundles two GPL components: **cdrdao** (GPL-2.0), which writes the CD, and
+**mutagen** (GPL-2.0-or-later), which reads the audio tags. Each
+[release](https://github.com/MooseOnTehLoose/discdesign/releases) that has a Flatpak bundle
+also has their source attached: the exact files the bundle was built from, as pinned by
+checksum in the [Flatpak manifest](flatpak/io.github.MooseOnTehLoose.discdesign.yml). If you
+pass the Flatpak on, pass on that source with it, or say where to get it. The license texts
+are inside the Flatpak, under `share/licenses` and in the Python packages' `dist-info` folders.
