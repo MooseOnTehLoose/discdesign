@@ -77,7 +77,8 @@ GTK 4.10+, libadwaita 1.6+ and PyGObject. Those come from your distribution (e.g
 ```bash
 flatpak install --user flathub org.gnome.Sdk//51 org.gnome.Platform//51 org.flatpak.Builder
 ./flatpak/build.sh            # build + install for this user
-./flatpak/build.sh bundle     # also write discdesign.flatpak (one installable file)
+./flatpak/build.sh bundle     # also write dist/: the bundle (one installable file) + GPL sources
+./flatpak/build.sh release    # bundle, then publish dist/ as GitHub release v<version>
 flatpak run io.github.MooseOnTehLoose.discdesign                  # GUI
 flatpak run io.github.MooseOnTehLoose.discdesign render ~/Music/Album -o ~/album.pdf
 ```

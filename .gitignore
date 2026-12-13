@@ -7,3 +7,4 @@ flatpak/build-dir/
 flatpak/repo/
 discdesign.flatpak
 *.exe
+dist/
