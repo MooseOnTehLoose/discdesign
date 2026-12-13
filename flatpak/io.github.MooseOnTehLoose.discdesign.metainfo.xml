@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.MooseOnTehLoose.discdesign</id>
+  <name>Disc Design</name>
+  <summary>Design and print CD inserts and disc labels</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.mooseontehloose">
+    <name>MooseOnTehLoose</name>
+  </developer>
+  <description>
+    <p>
+      Point Disc Design at a folder of CD audio and artwork and it lays out
+      everything you need to print for a burned CD, filled in with the album art,
+      track list and credits from the files.
+    </p>
+    <ul>
+      <li>Standard jewel case: folded booklet or single front card, and tray card with spines</li>
+      <li>Slim jewel case: folded front and back insert</li>
+      <li>Avery 8692 disc labels, with a calibration sheet to line up your printer</li>
+      <li>Reads tags from FLAC, MP3, AAC, Ogg, Opus, WAV and more, plus cue sheets</li>
+      <li>Credits for writers, producers, engineers and performers from the tags and credits files</li>
+      <li>Live preview, themes and colours; print-ready PDFs with bleed and crop marks</li>
+      <li>Help for printers without automatic two-sided printing</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.MooseOnTehLoose.discdesign.desktop</launchable>
+  <provides>
+    <binary>discdesign</binary>
+  </provides>
+  <categories>
+    <category>Graphics</category>
+  </categories>
+  <keywords>
+    <keyword>CD</keyword>
+    <keyword>jewel case</keyword>
+    <keyword>insert</keyword>
+    <keyword>label</keyword>
+    <keyword>Avery</keyword>
+  </keywords>
+  <branding>
+    <color type="primary" scheme_preference="light">#f3dcae</color>
+    <color type="primary" scheme_preference="dark">#2a2350</color>
+  </branding>
+  <content_rating type="oars-1.1"/>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <releases>
+    <release version="0.1.0" date="2026-12-12">
+      <description>
+        <p>First release.</p>
+      </description>
+    </release>
+  </releases>
+</component>

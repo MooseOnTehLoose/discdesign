@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+flatpak/.flatpak-builder/
+flatpak/build-dir/
+flatpak/repo/
+discdesign.flatpak
+*.exe

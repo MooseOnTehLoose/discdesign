@@ -1,0 +1,102 @@
+# Flatpak manifest for discdesign (CD jewel-case inserts and Avery 8692 disc labels).
+# Build and install with ./flatpak/build.sh
+id: io.github.MooseOnTehLoose.discdesign
+runtime: org.gnome.Platform
+runtime-version: '51'
+sdk: org.gnome.Sdk
+command: discdesign
+
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Album folders, images and save locations are chosen with the file chooser
+  # portal, which also reaches network shares (SMB, SFTP, NFS, WebDAV).
+  # Home access is kept so saved projects can find their artwork again when
+  # reopened, and so folders can be dragged in from Files.
+  - --filesystem=home
+  - --filesystem=/run/media
+  - --filesystem=/media
+  # Silhouette Cameo print & cut over Bluetooth LE (BlueZ on the system bus)
+  - --system-talk-name=org.bluez
+  # Audio CD burning: cdrdao opens the optical drive (/dev/sr*) directly,
+  # which Flatpak only exposes with access to all devices.
+  - --device=all
+
+cleanup:
+  - /include
+  - /lib/pkgconfig
+  - /share/man
+  - /man
+  - '*.a'
+  - '*.la'
+
+modules:
+  # The GNOME runtime provides Python 3.14, GTK 4, libadwaita and PyGObject.
+
+  # Python dependencies (x86_64 wheels)
+  - name: python3-deps
+    buildsystem: simple
+    build-commands:
+      - pip3 install --verbose --prefix=/app --no-deps --no-index
+        --find-links=file://${PWD} --no-build-isolation
+        mutagen reportlab charset_normalizer pillow pypdfium2 bleak dbus_fast
+    sources:
+      - type: file
+        url: https://files.pythonhosted.org/packages/47/d8/a29e4e3991765e7ce4ed1f7e4074fe1ba9da03e0048639734de60f9cadb9/mutagen-1.48.1-py3-none-any.whl
+        sha256: 4f077fe87d3fc7fba259aa63d8c026b18382ca6a42ef37c61e16f1b1b5b82fe7
+      - type: file
+        url: https://files.pythonhosted.org/packages/a7/83/2aad21e8b33e2a3e04e20cf2b3d59bbd5951fce9e35a7818618f0b0a65ae/reportlab-5.1.3-py3-none-any.whl
+        sha256: 1e2f6879aa1c62c329620f2658204a2bf48dd4203d03d2b221b43aa466deb372
+      - type: file
+        url: https://files.pythonhosted.org/packages/aa/a8/0fed9cde3b8197c99b0981bc53ee7f84cc38a3805a4c5f1c1003cda50588/charset_normalizer-3.5.3-cp314-cp314-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl
+        sha256: ee9de080e8d6221bbe4ba2667367b1cee0f47a53f60ffc5e431b698cd2f2b214
+      - type: file
+        url: https://files.pythonhosted.org/packages/1d/f2/1371707ce438ba9a43f9d24089828494ec6f9396e28cd7903aa704dd6306/pillow-13.0.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+        sha256: e91c2b1cbeae768c98752e67e717e283d68dae45717b41f2d91eaee648e37b7d
+      - type: file
+        url: https://files.pythonhosted.org/packages/c8/e5/2e668bc1bc6fe22f9006694b5571a2dd2c9b874d6a21d16ee839c8f7f6ea/pypdfium2-5.15.2-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+        sha256: dc31aea5b0fb9fefc9b537a65f4113980b2c40798445736a7e6565bc85161e37
+      - type: file
+        url: https://files.pythonhosted.org/packages/4d/f4/25642dbebe4d7aff3b36f95eae40c46a31f40b0f30f8c87b057456534ae3/bleak-3.1.0-py3-none-any.whl
+        sha256: 3cb08e03039f6e477c276252540416b287d4e3de63a86732780ff93a2f6e73ef
+      - type: file
+        url: https://files.pythonhosted.org/packages/3b/a7/ec412544064624f12681113debf1a991293e9632bd0125a03a8e652d00e8/dbus_fast-5.2.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
+        sha256: 7c66b094e96c221b877ccd6627bc3b9d808ac8317a8f6adc1cb2a0223e7d64e2
+
+  # cdrdao writes audio CDs disc-at-once with CD-TEXT (the Burn page).
+  # Command-line tool only: discdesign decodes the audio itself, so no
+  # gcdmaster GUI, MP3/Ogg input or toc2mp3.
+  - name: cdrdao
+    config-opts:
+      - --without-gcdmaster
+      - --without-mp3-support
+      - --without-ogg-support
+      - --without-lame
+    sources:
+      - type: archive
+        url: https://github.com/cdrdao/cdrdao/releases/download/rel_1_2_6/cdrdao-1.2.6.tar.bz2
+        sha256: 0cf29e1183ffd8e4d167c403d7a6ea2109a2dd4cd97e61f80417cf1373220ff4
+
+  - name: discdesign
+    buildsystem: simple
+    build-commands:
+      - install -d /app/share/discdesign
+      - cp -r discdesign /app/share/discdesign/
+      - python3 -m compileall -q /app/share/discdesign
+      - install -Dm755 flatpak/discdesign.sh /app/bin/discdesign
+      - install -Dm644 flatpak/io.github.MooseOnTehLoose.discdesign.desktop -t /app/share/applications
+      - install -Dm644 flatpak/io.github.MooseOnTehLoose.discdesign.svg -t /app/share/icons/hicolor/scalable/apps
+      - install -Dm644 flatpak/io.github.MooseOnTehLoose.discdesign.metainfo.xml -t /app/share/metainfo
+    sources:
+      - type: dir
+        path: ..
+        skip:
+          - .venv
+          - discdesign.egg-info
+          - flatpak/.flatpak-builder
+          - flatpak/build-dir
+          - flatpak/repo
+          - discdesign.flatpak
+          - SS_V5.0.556.001_W6R.exe

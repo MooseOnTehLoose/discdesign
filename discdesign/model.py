@@ -1,0 +1,165 @@
+"""Project data model: everything needed to print one album's inserts and labels.
+
+A project is saved as plain JSON so it can be edited by hand or kept next to
+the audio files.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+
+
+@dataclass
+class Track:
+    number: int = 0
+    title: str = ""
+    artist: str = ""          # only shown when it differs from the album artist
+    duration: float = 0.0     # seconds
+    credits: str = ""         # e.g. "Written by A. Person"
+    source: str = ""          # audio file the track came from (relative to the album folder)
+    start: float = 0.0        # seconds into that file where the track starts (cue sheets)
+
+
+@dataclass
+class Disc:
+    number: int = 1
+    title: str = ""           # optional subtitle, e.g. "Live in Berlin"
+    tracks: list[Track] = field(default_factory=list)
+
+    @property
+    def total_seconds(self) -> float:
+        return sum(t.duration for t in self.tracks)
+
+
+@dataclass
+class Images:
+    front: str = ""           # front cover / booklet front
+    back: str = ""            # tray card / slim-case back background
+    inside: str = ""          # booklet inside background
+    disc: str = ""            # disc label art (falls back to front)
+
+
+@dataclass
+class Style:
+    font: str = "Sans"                  # Sans | Serif | Mono
+    background: str = "#101418"
+    text: str = "#f2f2f2"
+    accent: str = "#e0a84a"
+    title_on_front: bool = True         # overlay title/artist on the front cover
+    show_track_credits: bool = True
+    show_durations: bool = True
+    disc_text_curved: bool = True       # arc the title around the disc label
+    disc_show_tracks: bool = False      # print a short track list on the disc
+    image_dim: float = 0.35             # 0..1 darkening behind text on images
+
+
+@dataclass
+class Output:
+    paper: str = "letter"               # letter | a4
+    standard_front: str = "booklet"     # booklet (4-panel, folded) | single (one card)
+    single_back: bool = False           # single card: track list printed on its back
+    pieces: list[str] = field(default_factory=lambda: [
+        "standard_front", "standard_tray", "slim", "disc_labels"])
+    crop_marks: bool = True
+    # Manual duplex (e.g. Canon PIXMA G620, which has no auto-duplexer): if the
+    # booklet's second side comes out upside down after reloading, set this.
+    inside_rotate_180: bool = False
+    # The same for single-card backs. Cards print portrait and turn over
+    # left-right (long edge), the booklet prints landscape (short edge), so a
+    # printer can need one rotated and not the other.
+    card_back_rotate_180: bool = False
+    bleed_mm: float = 3.0
+    # Avery 8692 printer calibration, millimetres (+x right, +y down)
+    label_offset_x_mm: float = 0.0
+    label_offset_y_mm: float = 0.0
+    label_copies: int = 1               # sheets of disc labels to print
+    # ---- Silhouette Cameo print & cut
+    cut_marks: bool = False             # print registration marks (and no crop marks)
+    cutter: str = ""                    # Bluetooth name or address of the Cameo
+    # defaults are the tested glossy photo paper preset (cutter.MATERIALS)
+    cut_force: int = 25                 # 1-33
+    cut_speed: int = 5                  # 1-30
+    cut_depth: int = 8                  # AutoBlade depth 1-10 (0 = leave as is)
+    cut_passes: int = 1
+    cut_material: str = "glossy-photo-es"  # blade preset (cutter.MATERIALS) or custom
+    cut_mat: str = "es"                 # sticky (adhesive) or es (electrostatic)
+    cut_offset_x: float = 0.0           # nudge cuts right (+) / left (-), mm
+    cut_offset_y: float = 0.0           # nudge cuts down (+) / up (-), mm
+    # fold lines: emboss (embossing/scoring tool), score (light blade pass),
+    # perforate (dashed cut) or off
+    crease_mode: str = "score"          # the glossy preset's tested light score
+    crease_holder: int = 2              # tool holder for the embossing tool
+    crease_force: int = 15
+    crease_speed: int = 3
+    # ---- audio CD burning
+    burn_device: str = ""               # e.g. /dev/sr0 (empty: the first writer found)
+    burn_speed: int = 0                 # 0 = the drive's choice
+    burn_gap: float = 0.0               # seconds between tracks (0 = gapless, as the files are)
+    burn_cd_text: bool = True
+
+
+@dataclass
+class Project:
+    title: str = ""
+    artist: str = ""
+    year: str = ""
+    genre: str = ""
+    label: str = ""                     # record label
+    catalog: str = ""
+    notes: str = ""                     # free text, printed in the booklet
+    credits: list[str] = field(default_factory=list)   # album-wide credit lines
+    discs: list[Disc] = field(default_factory=lambda: [Disc()])
+    images: Images = field(default_factory=Images)
+    style: Style = field(default_factory=Style)
+    output: Output = field(default_factory=Output)
+    source_folder: str = ""
+
+    # ---- convenience -------------------------------------------------
+    @property
+    def all_tracks(self) -> list[Track]:
+        return [t for d in self.discs for t in d.tracks]
+
+    @property
+    def multi_disc(self) -> bool:
+        return len(self.discs) > 1
+
+    # ---- persistence -------------------------------------------------
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def save(self, path: str | Path) -> None:
+        Path(path).write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False),
+                              encoding="utf-8")
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Project":
+        def build(klass, data):
+            if not isinstance(data, dict):
+                return klass()
+            names = {f.name for f in fields(klass)}
+            return klass(**{k: v for k, v in data.items() if k in names})
+
+        p = build(cls, {k: v for k, v in d.items()
+                        if k not in ("discs", "images", "style", "output")})
+        p.images = build(Images, d.get("images"))
+        p.style = build(Style, d.get("style"))
+        p.output = build(Output, d.get("output"))
+        discs = []
+        for dd in d.get("discs") or []:
+            disc = build(Disc, {k: v for k, v in dd.items() if k != "tracks"})
+            disc.tracks = [build(Track, t) for t in dd.get("tracks") or []]
+            discs.append(disc)
+        p.discs = discs or [Disc()]
+        return p
+
+    @classmethod
+    def load(cls, path: str | Path) -> "Project":
+        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+def fmt_time(seconds: float) -> str:
+    s = int(round(seconds))
+    if s >= 3600:
+        return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
+    return f"{s // 60}:{s % 60:02d}"

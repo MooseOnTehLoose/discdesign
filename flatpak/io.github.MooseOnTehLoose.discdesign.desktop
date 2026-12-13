@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Disc Design
+GenericName=CD Insert & Label Designer
+Comment=Design jewel-case inserts and Avery 8692 disc labels for burned CDs
+Exec=discdesign %f
+Icon=io.github.MooseOnTehLoose.discdesign
+Terminal=false
+Categories=Graphics;Publishing;
+Keywords=CD;jewel case;insert;tray card;booklet;label;Avery;cover;print;

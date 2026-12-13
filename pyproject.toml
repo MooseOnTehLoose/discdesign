@@ -1,0 +1,18 @@
+[project]
+name = "discdesign"
+version = "0.1.0"
+description = "Design CD jewel-case inserts (standard & slim) and Avery 8692 disc labels from an album folder"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["reportlab>=4.0", "mutagen>=1.46", "Pillow>=10.0", "pypdfium2>=4.0", "bleak>=1.0"]
+
+[project.scripts]
+discdesign = "discdesign.cli:main"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["discdesign"]
