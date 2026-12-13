@@ -56,6 +56,7 @@ automatic fallback to a CJK font (Droid Sans Fallback, MS Gothic …) for charac
 ./discdesign.sh duplex-test --cards -o duplex-cards.pdf   # ...and for the single-card sheet
 ./discdesign.sh disc ~/Music/Album -o disc.pdf --print Canon_TS700_series  # print onto a printable CD
 ./discdesign.sh disc --test --print Canon_TS700_series                      # disc tray alignment test
+./discdesign.sh disc-align album.json --scan --save   # measure that test on a flatbed, store the offsets
 ```
 
 `render` options: `--pieces standard_front standard_tray slim disc_labels`, `--paper letter|a4`,
@@ -87,6 +88,35 @@ discdesign renders each disc's label art clipped to the printable ring, centred 
 (nothing is printed past the printable diameter: ink outside the disc lands on the tray), and
 sends it with `PageSize=120x120mm InputSlot=Disc MediaType=Disc cupsPrintQuality=High`
 (at Normal quality the TS702a prints discs much lighter and flatter).
+
+Even at High quality a disc prints lighter and flatter than paper: the coating's darkest black
+is only about 27% of the way down from white, and midtones drift toward it. *Tone Correction*
+(Print page, or `--tone`) pre-compensates using the TS702a's measured response (per colour
+channel, `DISC_RESPONSE` in `render.py`). Values above the midtones are aimed at exactly, and
+the shadows ease down to the coating's limit so they keep their detail. With correction on, each
+disc page goes to the printer as a 600 dpi image, clipped to the printable ring. The preview shows
+the design itself, not the pre-compensated image.
+
+1. Send the job (GUI: *Print → Printable Discs → Print on Disc…*, or `discdesign disc … --print`).
+2. Wait for the printer to ask for the disc. Then take the multi-purpose tray from the back
+   of the cassette, put the disc on it print side up, and slide it in up to the arrows.
+   Don't insert the tray before the printer asks, or it is ejected. If you wait too long,
+   the printer times out and needs OK pressed.
+3. Each disc in the job asks for the next one in turn.
+
+To align: print the alignment test on a spare disc, lay it face down on a flatbed scanner (clear of
+the glass's edges, lid closed) and use *Measure Offsets from Scan…* on the Print page, or
+`discdesign disc-align PROJECT.json --scan --save`. It scans the disc at 600 dpi, fits the printed
+ring and the disc's edge, finds which way is up from the dot on the test, and offers corrected
+offsets. Any SANE scanner works; network ones need `sane-airscan`. With another scanner (or in
+the Flatpak, which has no `scanimage`), scan at 600 dpi yourself and use *Measure Offsets from Scan
+Image…* or `disc-align --image FILE`. The tray seats discs about 0.2 mm differently each time, so
+one round is usually enough.
+
+By hand: the white gaps between the printed outer ring and the disc's edge should be equal all
+round. If the left gap is wider than the right, the print sits too far right: set *Disc Offset X*
+to (right gap − left gap) ÷ 2, a negative number. Likewise for Y with the bottom and top gaps:
+(bottom − top) ÷ 2, where TOP is printed (+ moves the print down, away from TOP).
 
 Even at High quality a disc prints lighter and flatter than paper: the coating's darkest black
 is only about 27% of the way down from white, and midtones drift toward it. *Tone Correction*

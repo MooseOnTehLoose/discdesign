@@ -1060,7 +1060,8 @@ def layout_disc_prints(c: Canvas, ctxs, outline=False, copies=None):
 
 def disc_test_page(path_or_buf, out):
     """Alignment test for the disc tray: rings at the printable outer and
-    inner diameters, a cross through the centre, and 1 mm ticks along it."""
+    inner diameters, a cross through the centre, 1 mm ticks along it, and a
+    dot on the up arm. Scan it and discalign.measure finds the offsets."""
     outer, inner, ox, oy = disc_geometry(out)
     c = Canvas(path_or_buf, pagesize=(DISC_PAGE * mm, DISC_PAGE * mm))
     c.setTitle("Disc tray alignment test")
@@ -1083,6 +1084,7 @@ def disc_test_page(path_or_buf, out):
             else:
                 c.line(px - ln / 2, py, px + ln / 2, py)
     c.setFillColor(Color(0, 0, 0))
+    c.circle(cx, cy + (R + r) / 2, 2 * mm, stroke=0, fill=1)   # up marker, for discalign
     c.setFont("Helvetica-Bold", 9)
     c.drawString(cx + 2 * mm, cy + R - 16 * mm, "TOP")
     c.setFont("Helvetica", 6)

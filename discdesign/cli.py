@@ -8,6 +8,7 @@
   discdesign cutter                              find the Cameo over Bluetooth
   discdesign duplex-test [--cards] [-o duplex-test.pdf]   manual two-sided printing check
   discdesign disc SOURCE... [-o disc.pdf] [--print [PRINTER]] [--test]   print straight onto discs
+  discdesign disc-align [PROJECT.json] --scan [DEVICE] | --image FILE [--save]   offsets from a scan
 """
 from __future__ import annotations
 
@@ -180,6 +181,21 @@ def main(argv=None):
                          "design unchanged, as vectors)")
     dp.add_argument("--test", action="store_true", help="an alignment test page instead of the album art")
 
+    da = sub.add_parser("disc-align", help="measure the disc-tray offsets from a scan of the printed "
+                                           "alignment test (discdesign disc --test)")
+    da.add_argument("project", nargs="?", help="project .json the test was printed with: its diameters and "
+                                               "offsets are used, and --save stores the new offsets in it")
+    da.add_argument("--scan", nargs="?", const="", metavar="DEVICE",
+                    help="scan the disc now with SANE (default: the first flatbed found)")
+    da.add_argument("--image", help="measure this scan instead (300 dpi or more; 600 is best)")
+    da.add_argument("--dpi", type=float, help="the image's resolution, if the file doesn't record it")
+    da.add_argument("--offset", nargs=2, type=float, metavar=("X_MM", "Y_MM"),
+                    help="offsets the test was printed with (default: the project's, or 0 0)")
+    da.add_argument("--outer", type=float, metavar="MM", help="printable diameter the test was printed with")
+    da.add_argument("--inner", type=float, metavar="MM", help="hub diameter the test was printed with")
+    da.add_argument("--save", action="store_true", help="write the corrected offsets into the project")
+    da.add_argument("--keep-scan", metavar="FILE", help="also save the scan (PNG)")
+
     cc = sub.add_parser("cutter", help="find the Cameo over Bluetooth and show its version and status")
     cc.add_argument("--device")
     cc.add_argument("--send", action="append", metavar="CMD",
@@ -297,6 +313,63 @@ def main(argv=None):
                 print(f"Wait for the printer to ask for the disc ({n} in all), then load each "
                       "printable disc in the tray.")
             return rc
+        return 0
+
+    if args.cmd == "disc-align":
+        from . import discalign
+        from .model import Output
+        from .render import disc_geometry
+        if (args.scan is None) == (args.image is None):
+            print("give --scan [DEVICE] or --image FILE", file=sys.stderr)
+            return 2
+        proj = None
+        if args.project:
+            if not args.project.endswith(".json"):
+                print("the project must be a saved .json (it holds the offsets)", file=sys.stderr)
+                return 2
+            proj = Project.load(args.project)
+        o = proj.output if proj else Output()
+        if args.outer is not None:
+            o.disc_outer_mm = args.outer
+        if args.inner is not None:
+            o.disc_inner_mm = args.inner
+        if args.offset:
+            o.disc_offset_x_mm, o.disc_offset_y_mm = args.offset
+        outer, inner, x0, y0 = disc_geometry(o)
+        try:
+            if args.image:
+                from PIL import Image
+                img = Image.open(args.image)
+                img.load()
+                dpi = args.dpi
+            else:
+                dev = args.scan
+                if not dev:
+                    devs = discalign.scanners()
+                    if not devs:
+                        print("No scanner found (needs SANE's scanimage, and sane-airscan for network "
+                              "scanners). Scan the disc yourself and use --image.", file=sys.stderr)
+                        return 1
+                    dev, desc = devs[0]
+                    print(f"Scanner: {desc}")
+                img, dpi = discalign.scan_disc(dev, progress=print)
+                if args.keep_scan:
+                    img.save(args.keep_scan, dpi=(dpi, dpi))
+                    print(f"Saved the scan to {args.keep_scan}")
+            res = discalign.measure(img, dpi, outer=outer, inner=inner)
+        except discalign.AlignError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        nx, ny = res.offsets(x0, y0)
+        print(res.summary())
+        print(f"Printed with offsets X {x0:+.2f} Y {y0:+.2f}; corrected: X {nx:+.2f} Y {ny:+.2f}")
+        print(f"  (discdesign disc ... --offset {nx:.2f} {ny:.2f})")
+        if args.save and proj:
+            o.disc_offset_x_mm, o.disc_offset_y_mm = nx, ny
+            proj.save(args.project)
+            print(f"Saved them in {args.project}")
+        elif args.save:
+            print("--save needs a project .json", file=sys.stderr)
         return 0
 
     if args.cmd == "cutter":

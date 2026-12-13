@@ -21,7 +21,7 @@ from .analyze import analyze_folder  # noqa: E402
 from .fonts import FAMILIES  # noqa: E402
 from .model import Disc, Project, Track, fmt_time  # noqa: E402
 from .render import (DISC_INNER_RANGE, DISC_OUTER_RANGE, PIECES, calibration_page,  # noqa: E402
-                     disc_test_page, duplex_test, preview_keys, render_disc_pdf, render_pdf,
+                     disc_geometry, disc_test_page, duplex_test, preview_keys, render_disc_pdf, render_pdf,
                      render_preview_pdf)
 
 APP_ID = "io.github.MooseOnTehLoose.discdesign"
@@ -790,9 +790,9 @@ class Window(Adw.ApplicationWindow):
         self._spin(g, "Hub Diameter", *DISC_INNER_RANGE, 0.5, 1, lambda: out().disc_inner_mm,
                    lambda v: setattr(out(), "disc_inner_mm", v),
                    "Unprinted centre, millimetres: about 41 for most discs, 22 for hub-printable ones")
-        self._spin(g, "Disc Offset X", -5, 5, 0.05, 2, lambda: out().disc_offset_x_mm,
+        self.disc_x_row = self._spin(g, "Disc Offset X", -5, 5, 0.05, 2, lambda: out().disc_offset_x_mm,
                    lambda v: setattr(out(), "disc_offset_x_mm", v), "Millimetres, + moves the print right")
-        self._spin(g, "Disc Offset Y", -5, 5, 0.05, 2, lambda: out().disc_offset_y_mm,
+        self.disc_y_row = self._spin(g, "Disc Offset Y", -5, 5, 0.05, 2, lambda: out().disc_offset_y_mm,
                    lambda v: setattr(out(), "disc_offset_y_mm", v),
                    "Millimetres, + moves the print down (away from TOP on the test)")
         self._spin(g, "Copies of Each Disc", 1, 50, 1, 0, lambda: out().disc_copies,
@@ -807,6 +807,10 @@ class Window(Adw.ApplicationWindow):
                             action_name="win.export-disc"))
         g.add(Adw.ButtonRow(title="Print Alignment Test on Disc…", start_icon_name="printer-symbolic",
                             action_name="win.print-disc-test"))
+        g.add(Adw.ButtonRow(title="Measure Offsets from Scan…", start_icon_name="scanner-symbolic",
+                            action_name="win.disc-align-scan"))
+        g.add(Adw.ButtonRow(title="Measure Offsets from Scan Image…", start_icon_name="image-x-generic-symbolic",
+                            action_name="win.disc-align-image"))
 
         page.add(Adw.PreferencesGroup(
             title="Printer Settings",
@@ -1495,6 +1499,8 @@ class Window(Adw.ApplicationWindow):
             ("print-disc", lambda *_: self.print_disc(), []),
             ("print-disc-test", lambda *_: self.print_disc(test=True), []),
             ("disc-test", lambda *_: self.export_disc_test(), []),
+            ("disc-align-scan", lambda *_: self.disc_align(), []),
+            ("disc-align-image", lambda *_: self.disc_align(from_file=True), []),
         ]:
             act = Gio.SimpleAction.new(name, None)
             act.connect("activate", cb)
@@ -1992,6 +1998,111 @@ class Window(Adw.ApplicationWindow):
         out = Project.from_dict({"output": self.proj.output.__dict__}).output
         self._save_pdf("Save Disc Tray Alignment Test", "disc-tray-alignment.pdf",
                        lambda p: disc_test_page(p, out), "Wrote {name}. Print it on a spare printable disc.")
+
+    # ---------------------------------------------------------------- disc tray offsets from a scan
+    def disc_align(self, from_file=False):
+        """Measure the printed alignment test on a flatbed scan (or a scan
+        image) and offer the corrected offsets. The test is assumed to have
+        been printed with the current diameters and offsets."""
+        from . import discalign
+        o = self.proj.output
+        outer, inner, x0, y0 = disc_geometry(o)
+
+        def run(produce, what):
+            self.toast(f"{what}…", timeout=3)
+
+            def work():
+                try:
+                    res, err = discalign.measure(*produce(), outer=outer, inner=inner), None
+                except discalign.AlignError as e:
+                    res, err = None, str(e)
+                except Exception as e:  # scanner gone, unreadable file …
+                    res, err = None, f"{type(e).__name__}: {e}"
+                GLib.idle_add(show, res, err)
+            threading.Thread(target=work, daemon=True).start()
+
+        def show(res, err):
+            if err:
+                dlg = Adw.AlertDialog(heading="Couldn't Measure the Disc", body=err)
+                dlg.add_response("ok", "OK")
+                dlg.present(self)
+                return False
+            nx, ny = res.offsets(x0, y0)
+            dlg = Adw.AlertDialog(
+                heading="Disc Offsets Measured",
+                body=f"{res.summary()}\n\nThe test was printed with offsets X {x0:+.2f}, Y {y0:+.2f} mm. "
+                     f"Corrected: X {nx:+.2f}, Y {ny:+.2f} mm."
+                     + ("\n\nThe tray can place a disc about 0.2 mm differently each time, so changes "
+                        "smaller than that aren't worth chasing." if max(abs(nx - x0), abs(ny - y0)) < 0.15
+                        else ""))
+            dlg.add_response("cancel", "Keep Current")
+            dlg.add_response("apply", "Apply")
+            dlg.set_response_appearance("apply", Adw.ResponseAppearance.SUGGESTED)
+            dlg.set_default_response("apply")
+            dlg.set_close_response("cancel")
+
+            def respond(_d, r):
+                if r == "apply":
+                    self.disc_x_row.set_value(max(-5.0, min(5.0, nx)))
+                    self.disc_y_row.set_value(max(-5.0, min(5.0, ny)))
+                    self.toast(f"Disc offsets set to X {nx:+.2f}, Y {ny:+.2f} mm.")
+            dlg.connect("response", respond)
+            dlg.present(self)
+            return False
+
+        if from_file:
+            dlg = Gtk.FileDialog(title="Choose a Scan of the Alignment Test", filters=IMAGE_FILTERS())
+
+            def done(d, res):
+                try:
+                    path = _path_of(d.open_finish(res))
+                except GLib.Error:
+                    return
+                if not path:
+                    self.toast("That location can't be read as a local file.")
+                    return
+
+                def load():
+                    from PIL import Image
+                    img = Image.open(path)
+                    img.load()
+                    return (img,)
+                run(load, "Measuring")
+            dlg.open(self, None, done)
+            return
+
+        self.toast("Looking for a scanner…", timeout=3)
+
+        def find():
+            devs = discalign.scanners()
+            GLib.idle_add(found, devs)
+
+        def found(devs):
+            if not devs:
+                self.toast("No scanner found. It needs SANE's scanimage (and sane-airscan for network "
+                           "scanners); or use Measure Offsets from Scan Image.", timeout=8)
+                return False
+            dev, desc = devs[0]
+            dlg = Adw.AlertDialog(
+                heading="Scan the Alignment Test",
+                body=f"Lay the printed alignment test face down on the glass of {desc}, clear of the "
+                     "glass's edges, and close the lid. The test should have been printed with the "
+                     "current diameters and offsets.")
+            dlg.add_response("cancel", "Cancel")
+            dlg.add_response("scan", "Scan")
+            dlg.set_response_appearance("scan", Adw.ResponseAppearance.SUGGESTED)
+            dlg.set_default_response("scan")
+            dlg.set_close_response("cancel")
+
+            def respond(_d, r):
+                if r == "scan":
+                    def say(msg):
+                        GLib.idle_add(lambda: self.toast(msg, timeout=4) and False)
+                    run(lambda: discalign.scan_disc(dev, progress=say), "Scanning")
+            dlg.connect("response", respond)
+            dlg.present(self)
+            return False
+        threading.Thread(target=find, daemon=True).start()
 
     def export_duplex_test(self, cards=False):
         paper = self.proj.output.paper
