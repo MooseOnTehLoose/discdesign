@@ -1,4 +1,5 @@
-"""PDF rendering of jewel-case inserts and Avery 8692 disc labels.
+"""PDF rendering of jewel-case inserts, Avery 8692 disc labels and art for
+printing straight onto printable discs (Canon disc tray).
 
 All piece geometry is in millimetres; reportlab works in points (1/72 in).
 Each piece is drawn in its own coordinate system whose origin is the bottom-left
@@ -37,6 +38,24 @@ AVERY_DIAMETER = 4.65 * 25.4       # 118.1 mm printed face
 AVERY_HOLE = 41.0                  # centre hole cut, ~1.61 in
 AVERY_CENTERS = [(4.25 * 25.4, 2.84 * 25.4), (4.25 * 25.4, 8.16 * 25.4)]  # (x, y from top)
 AVERY_BLEED = 1.5                  # print-to-the-edge overprint, mm
+
+# Printing straight onto a printable disc in a Canon disc tray (TS700 series
+# "multi-purpose tray", other PIXMAs' disc trays): the printer takes a
+# 120 x 120 mm page (IPP media-source/media-type "disc", 0.1 mm margins) and
+# centres it on the disc. Nothing is printed past the printable ring: ink
+# outside the disc lands on the tray.
+DISC_PAGE = 120.0
+DISC_OUTER_RANGE = (80.0, 120.0)   # printable diameter limits accepted, mm
+DISC_INNER_RANGE = (15.0, 50.0)    # hub (non-printable centre) diameter limits, mm
+DISC_SPINDLE = 15.0                # the disc's real centre hole
+
+# How a Canon TS702a prints on inkjet-printable discs (High quality), per
+# channel, measured from a 600 dpi scan against the design with the disc's
+# own white as 255: printed = floor + (255 - floor) * (value / 255) ** gamma.
+# The floor is the darkest the disc coating shows, whatever ink goes down.
+DISC_RESPONSE = ((69.0, 1.15), (69.0, 1.20), (68.5, 1.34))   # R, G, B: (floor, gamma)
+DISC_TONE_KNEE = 130.0             # design values above this are aimed at exactly
+DISC_RASTER_DPI = 600
 
 PIECES = {
     "standard_front": "Standard case - front insert",
@@ -885,16 +904,18 @@ def _arc_text(c: Canvas, text, font, size, cx, cy, radius, top=True):
         ang = ang - 2 * half if top else ang + 2 * half
 
 
-def draw_disc_label(c: Canvas, ctx: Ctx, disc: Disc, cx, cy):
-    """One disc face centred at (cx, cy) points."""
+def draw_disc_label(c: Canvas, ctx: Ctx, disc: Disc, cx, cy,
+                    diameter=AVERY_DIAMETER, hole=AVERY_HOLE, bleed=AVERY_BLEED):
+    """One disc face centred at (cx, cy) points: a ring *diameter* across
+    with a *hole* in the middle (mm), the art running *bleed* mm past both."""
     p = ctx.p
-    R = AVERY_DIAMETER / 2 * mm
-    Rb = R + AVERY_BLEED * mm
-    r_hole = AVERY_HOLE / 2 * mm
+    R = diameter / 2 * mm
+    Rb = R + bleed * mm
+    r_hole = hole / 2 * mm
     c.saveState()
     path = c.beginPath()
     path.circle(cx, cy, Rb)
-    path.circle(cx, cy, max(0, r_hole - AVERY_BLEED * mm))
+    path.circle(cx, cy, max(0, r_hole - bleed * mm))
     c.clipPath(path, stroke=0, fill=0, fillMode=FILL_EVEN_ODD)  # ring
     c.setFillColor(ctx.bg)
     c.rect(cx - Rb, cy - Rb, 2 * Rb, 2 * Rb, stroke=0, fill=1)
@@ -983,6 +1004,168 @@ def _label_outline(c: Canvas, cx, cy):
     c.circle(cx, cy, AVERY_DIAMETER / 2 * mm)
     c.circle(cx, cy, AVERY_HOLE / 2 * mm)
     c.setDash()
+
+
+# ------------------------------------------------------------------ printable discs (Canon disc tray)
+
+def disc_geometry(out) -> tuple[float, float, float, float]:
+    """(outer, inner, offset x, offset y) in mm, clamped to what can work."""
+    outer = min(max(out.disc_outer_mm, DISC_OUTER_RANGE[0]), DISC_OUTER_RANGE[1])
+    inner = min(max(out.disc_inner_mm, DISC_INNER_RANGE[0]), DISC_INNER_RANGE[1], outer - 20)
+    return outer, inner, out.disc_offset_x_mm, out.disc_offset_y_mm
+
+
+def _disc_centre(ox, oy):
+    """Where the disc's centre is printed on the 120 mm page, in points
+    (+x right, +y down as the printed disc is read)."""
+    return (DISC_PAGE / 2 + ox) * mm, (DISC_PAGE / 2 - oy) * mm
+
+
+def _disc_outline(c: Canvas):
+    """The physical disc and its spindle hole (at the page centre, where the
+    tray holds it), for previews."""
+    c.saveState()
+    c.setStrokeColor(Color(0.5, 0.5, 0.5))
+    c.setLineWidth(0.3)
+    c.setDash(2, 2)
+    m = DISC_PAGE / 2 * mm
+    c.circle(m, m, DISC_PAGE / 2 * mm - 0.3)
+    c.circle(m, m, DISC_SPINDLE / 2 * mm)
+    c.restoreState()
+
+
+def disc_slots(ctxs: list[Ctx]) -> list[tuple[Ctx, Disc]]:
+    """Every disc of every album in order: one page (one printed disc) each."""
+    return [(cx, d) for cx in ctxs for d in (cx.p.discs or [Disc()])]
+
+
+def layout_disc_prints(c: Canvas, ctxs, outline=False, copies=None):
+    ctxs = ctxs if isinstance(ctxs, list) else [ctxs]
+    out = ctxs[0].p.output
+    outer, inner, ox, oy = disc_geometry(out)
+    cx, cy = _disc_centre(ox, oy)
+    for _ in range(max(1, out.disc_copies if copies is None else copies)):
+        for cx_, disc in disc_slots(ctxs):
+            c.setPageSize((DISC_PAGE * mm, DISC_PAGE * mm))
+            if outline:     # preview: show the bare tray around the disc
+                c.setFillColor(Color(0.85, 0.85, 0.85))
+                c.rect(0, 0, DISC_PAGE * mm, DISC_PAGE * mm, stroke=0, fill=1)
+                c.setFillColor(Color(0.96, 0.96, 0.96))
+                c.circle(DISC_PAGE / 2 * mm, DISC_PAGE / 2 * mm, DISC_PAGE / 2 * mm, stroke=0, fill=1)
+            draw_disc_label(c, cx_, disc, cx, cy, diameter=outer, hole=inner, bleed=0)
+            if outline:
+                _disc_outline(c)
+            c.showPage()
+
+
+def disc_test_page(path_or_buf, out):
+    """Alignment test for the disc tray: rings at the printable outer and
+    inner diameters, a cross through the centre, and 1 mm ticks along it."""
+    outer, inner, ox, oy = disc_geometry(out)
+    c = Canvas(path_or_buf, pagesize=(DISC_PAGE * mm, DISC_PAGE * mm))
+    c.setTitle("Disc tray alignment test")
+    c.setAuthor("discdesign")
+    cx, cy = _disc_centre(ox, oy)
+    R, r = outer / 2 * mm, inner / 2 * mm
+    c.setStrokeColor(Color(0, 0, 0))
+    c.setLineWidth(0.35)
+    c.circle(cx, cy, R)
+    c.circle(cx, cy, r)
+    for sx, sy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        c.line(cx + sx * r, cy + sy * r, cx + sx * R, cy + sy * R)
+        # ticks 1 mm apart inward from the outer ring; every 5th longer
+        for k in range(0, 11):
+            d = R - k * mm
+            ln = (2.2 if k % 5 == 0 else 1.2) * mm
+            px, py = cx + sx * d, cy + sy * d
+            if sx:
+                c.line(px, py - ln / 2, px, py + ln / 2)
+            else:
+                c.line(px - ln / 2, py, px + ln / 2, py)
+    c.setFillColor(Color(0, 0, 0))
+    c.setFont("Helvetica-Bold", 9)
+    c.drawString(cx + 2 * mm, cy + R - 16 * mm, "TOP")
+    c.setFont("Helvetica", 6)
+    for i, t in enumerate([f"outer {outer:g} mm, inner {inner:g} mm",
+                           f"offset x {ox:+g} mm, y {oy:+g} mm",
+                           "ticks: 1 mm in from the outer ring",
+                           "gaps to the disc edge should match"]):
+        c.drawString(cx + 2 * mm, cy - r - 8 * mm - i * 8, t)
+    c.showPage()
+    c.save()
+
+
+def disc_tone_lut(strength: float) -> list[int]:
+    """A 768-entry RGB table that pre-compensates the disc's response
+    (DISC_RESPONSE): above DISC_TONE_KNEE the print is aimed at the design
+    value itself; below it the aim eases down to the disc's floor, so the
+    shadows keep their detail instead of all clipping to the floor.
+    *strength* 0..1 blends from no change to the full correction."""
+    strength = min(max(strength, 0.0), 1.0)
+    lut = []
+    for floor, gamma in DISC_RESPONSE:
+        k = DISC_TONE_KNEE
+        p = k / (k - floor)               # slope 1 at the knee
+        for v in range(256):
+            aim = v if v >= k else floor + (k - floor) * (v / k) ** p
+            x = 255 * max(0.0, (aim - floor) / (255 - floor)) ** (1 / gamma)
+            lut.append(int(round(v + strength * (x - v))))
+        lut[-1] = 255                     # unprinted stays unprinted
+    return lut
+
+
+def _tone_corrected(pdf_bytes: bytes, out, strength: float, title: str, ring=None):
+    """Rasterise each page and apply disc_tone_lut, as a new PDF of images.
+    ring = (cx, cy, outer, inner) in points: paint only inside it, so JPEG
+    ringing at the art's edge can't put faint ink on the rim or the hub."""
+    import pypdfium2 as pdfium
+    lut = disc_tone_lut(strength)
+    src = pdfium.PdfDocument(pdf_bytes)
+    c = Canvas(out, pagesize=(DISC_PAGE * mm, DISC_PAGE * mm))
+    c.setTitle(title)
+    c.setAuthor("discdesign")
+    try:
+        for page in src:
+            w, h = page.get_size()
+            img = page.render(scale=DISC_RASTER_DPI / 72).to_pil().convert("RGB").point(lut)
+            buf = io.BytesIO()
+            img.save(buf, "JPEG", quality=95, subsampling=0, dpi=(DISC_RASTER_DPI,) * 2)
+            buf.seek(0)
+            c.setPageSize((w, h))
+            c.saveState()
+            if ring:
+                cx, cy, ro, ri = ring
+                path = c.beginPath()
+                path.circle(cx, cy, ro)
+                path.circle(cx, cy, ri)
+                c.clipPath(path, stroke=0, fill=0, fillMode=FILL_EVEN_ODD)
+            c.drawImage(ImageReader(buf), 0, 0, w, h)
+            c.restoreState()
+            c.showPage()
+    finally:
+        src.close()
+    c.save()
+
+
+def render_disc_pdf(projects, out, outlines=False, tone: float | None = None):
+    """One 120 x 120 mm page per disc, to print in the disc tray. tone
+    (0..1, default: the project's disc_tone) pre-compensates the disc's
+    light, flat print; the page is then sent as a 600 dpi image."""
+    projs = _batch(projects)
+    ctxs = [Ctx(p) for p in projs]
+    title = "  +  ".join(_album_name(p) for p in projs) or "Printable disc"
+    tone = projs[0].output.disc_tone if tone is None else tone
+    target = io.BytesIO() if tone > 0 else out
+    c = Canvas(target, pagesize=(DISC_PAGE * mm, DISC_PAGE * mm))
+    c.setTitle(title)
+    c.setAuthor("discdesign")
+    layout_disc_prints(c, ctxs, outline=outlines)
+    c.save()
+    if tone > 0:
+        outer, inner, ox, oy = disc_geometry(projs[0].output)
+        cx, cy = _disc_centre(ox, oy)
+        _tone_corrected(target.getvalue(), out, tone, title,
+                        ring=(cx, cy, outer / 2 * mm, inner / 2 * mm))
 
 
 def calibration_page(path_or_buf, offset_x=0.0, offset_y=0.0):
@@ -1131,6 +1314,11 @@ def render_preview_pdf(proj: Project, key: str, batch: list[Project] | None = No
     sheet previews (for on-screen preview). batch = all loaded albums in order."""
     batch = _batch(batch) if batch else [proj]
     buf = io.BytesIO()
+    if key == "disc_print":
+        c = Canvas(buf)
+        layout_disc_prints(c, [Ctx(proj)], outline=True, copies=1)    # this album's first disc
+        c.save()
+        return buf.getvalue()
     if key in ("disc_labels", "card_sheet", "card_back_sheet"):
         c = Canvas(buf)
         ctxs = [Ctx(p) for p in batch]
@@ -1184,5 +1372,6 @@ def preview_keys(proj: Project, n_albums: int = 1) -> list[tuple[str, str]]:
     else:
         keys += [("booklet_outside", "Booklet outside"), ("booklet_inside", "Booklet inside")]
     keys += [("standard_tray", "Tray card"), ("slim", "Slim insert"),
-             ("disc_labels", "Disc labels (both albums)" if n_albums > 1 else "Disc labels")]
+             ("disc_labels", "Disc labels (both albums)" if n_albums > 1 else "Disc labels"),
+             ("disc_print", "Printable disc")]
     return keys

@@ -74,6 +74,13 @@ class Output:
     label_offset_x_mm: float = 0.0
     label_offset_y_mm: float = 0.0
     label_copies: int = 1               # sheets of disc labels to print
+    # ---- printing straight onto printable discs (Canon disc tray, e.g. TS702a)
+    disc_outer_mm: float = 118.0        # printable diameter
+    disc_inner_mm: float = 41.0         # hub left unprinted (hub-printable discs: ~22)
+    disc_offset_x_mm: float = 0.0       # tray alignment, + moves the print right
+    disc_offset_y_mm: float = 0.0       # + moves the print down (toward the disc's bottom)
+    disc_copies: int = 1                # times to print each disc
+    disc_tone: float = 1.0              # 0..1: darken/add contrast against the disc's light print
     # ---- Silhouette Cameo print & cut
     cut_marks: bool = False             # print registration marks (and no crop marks)
     cutter: str = ""                    # Bluetooth name or address of the Cameo

@@ -9,6 +9,7 @@ Design and print everything for a burned audio CD:
 | Standard jewel case **tray card** | 151 × 118 mm | 138 mm back + two 6.5 mm spines with text |
 | **Slim** jewel case insert | 240 × 120 mm | back panel (shows through the tray) + front, fold in half |
 | **Avery 8692** disc labels | 4.65" discs, 2 per US Letter sheet | print-to-the-edge, curved or straight text, optional track list |
+| **Printable discs** (Canon disc tray, e.g. TS702a) | 120 × 120 mm page per disc | the disc-label design printed straight onto inkjet-printable CDs |
 
 All print-ready PDF output, with 3 mm bleed, crop marks and fold marks.
 
@@ -53,12 +54,18 @@ automatic fallback to a CJK font (Droid Sans Fallback, MS Gothic …) for charac
 ./discdesign.sh calibrate -o avery-test.pdf    # Avery 8692 alignment sheet
 ./discdesign.sh duplex-test -o duplex.pdf      # learn manual two-sided printing (booklet)
 ./discdesign.sh duplex-test --cards -o duplex-cards.pdf   # ...and for the single-card sheet
+./discdesign.sh disc ~/Music/Album -o disc.pdf --print Canon_TS700_series  # print onto a printable CD
+./discdesign.sh disc --test --print Canon_TS700_series                      # disc tray alignment test
 ```
 
 `render` options: `--pieces standard_front standard_tray slim disc_labels`, `--paper letter|a4`,
 `--single-front`, `--single-back` (track list on the card's back), `--no-crop-marks`,
 `--rotate-inside`, `--rotate-card-backs`, `--label-offset X Y`, `--outlines`. With two sources,
 the first album's saved print settings apply to both.
+
+`disc` options: `--outer MM` (printable diameter, default 118), `--inner MM` (unprinted hub,
+default 41; about 22 for hub-printable discs), `--offset X Y` (tray alignment, + = right/down),
+`--copies N`, `--tone PCT` (tone correction, default 100; 0 = off), `--lp-option NAME=VALUE`, `--test`.
 
 The GUI (GTK 4 + libadwaita) has pages for album info/credits/notes, tracks (edit, reorder,
 add discs), artwork, style (themes, colours, fonts, darkening of art behind text) and print
@@ -71,6 +78,36 @@ Requires Python 3.10+, `reportlab`, `mutagen`, `Pillow`, `pypdfium2` (preview), 
 GTK 4.10+, libadwaita 1.6+ and PyGObject. Those come from your distribution (e.g.
 `python3-gi gir1.2-gtk-4.0 gir1.2-adw-1`); create the virtualenv with
 `--system-site-packages` so it can see them, as `discdesign.sh` does.
+
+### Printing on discs (Canon TS702a and other disc-tray PIXMAs)
+
+No Canon software is needed. The printer's driverless (IPP Everywhere / AirPrint) queue
+advertises a disc tray: media source and type `disc` on a 120 × 120 mm page with 0.1 mm margins.
+discdesign renders each disc's label art clipped to the printable ring, centred on that page
+(nothing is printed past the printable diameter: ink outside the disc lands on the tray), and
+sends it with `PageSize=120x120mm InputSlot=Disc MediaType=Disc cupsPrintQuality=High`
+(at Normal quality the TS702a prints discs much lighter and flatter).
+
+Even at High quality a disc prints lighter and flatter than paper: the coating's darkest black
+is only about 27% of the way down from white, and midtones drift toward it. *Tone Correction*
+(Print page, or `--tone`) pre-compensates using the TS702a's measured response (per colour
+channel, `DISC_RESPONSE` in `render.py`). Values above the midtones are aimed at exactly, and
+the shadows ease down to the coating's limit so they keep their detail. With correction on, each
+disc page goes to the printer as a 600 dpi image, clipped to the printable ring. The preview shows
+the design itself, not the pre-compensated image.
+
+1. Send the job (GUI: *Print → Printable Discs → Print on Disc…*, or `discdesign disc … --print`).
+2. Wait for the printer to ask for the disc. Then take the multi-purpose tray from the back
+   of the cassette, put the disc on it print side up, and slide it in up to the arrows.
+   Don't insert the tray before the printer asks, or it is ejected. If you wait too long,
+   the printer times out and needs OK pressed.
+3. Each disc in the job asks for the next one in turn.
+
+To align: print the alignment test on a spare disc. The white gaps between the printed outer
+ring and the disc's edge should be equal all round. If the left gap is wider than the right,
+the print sits too far right: set *Disc Offset X* to (right gap − left gap) ÷ 2, a negative
+number. Likewise for Y with the bottom and top gaps: (bottom − top) ÷ 2, where TOP is printed
+(+ moves the print down, away from TOP).
 
 ### Flatpak
 

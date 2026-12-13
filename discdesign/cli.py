@@ -7,6 +7,7 @@
   discdesign cut SOURCE... --list | --page N [--dry-run FILE]   Silhouette Cameo print & cut
   discdesign cutter                              find the Cameo over Bluetooth
   discdesign duplex-test [--cards] [-o duplex-test.pdf]   manual two-sided printing check
+  discdesign disc SOURCE... [-o disc.pdf] [--print [PRINTER]] [--test]   print straight onto discs
 """
 from __future__ import annotations
 
@@ -16,7 +17,34 @@ import time
 from pathlib import Path
 
 from .model import Project, fmt_time
-from .render import PIECES, calibration_page, duplex_test, render_pdf
+from .render import (DISC_INNER_RANGE, DISC_OUTER_RANGE, PIECES, calibration_page, disc_test_page,
+                     duplex_test, render_disc_pdf, render_pdf)
+
+# CUPS options for a printable disc in the disc tray (Canon driverless/IPP
+# Everywhere queues: PageSize 120x120mm, InputSlot Disc, MediaType Disc).
+# High quality: on a TS702a, Normal printed discs far too light and flat
+# (scanned: shadows 114/255 vs 82 at High, saturation 0.19 vs 0.25).
+DISC_LP_OPTIONS = ["PageSize=120x120mm", "InputSlot=Disc", "MediaType=Disc", "cupsPrintQuality=High"]
+
+
+def _lp(pdf: str, title: str, printer: str, options: list[str]) -> int:
+    """Send *pdf* to CUPS at actual size. printer '' = the default printer."""
+    import shutil
+    import subprocess
+    if not shutil.which("lp"):
+        print("lp (CUPS) not found; print the PDF from another program", file=sys.stderr)
+        return 1
+    cmd = ["lp", "-t", title, "-o", "print-scaling=none", "-o", "fit-to-page=false"]
+    if printer:
+        cmd += ["-d", printer]
+    for opt in options:
+        cmd += ["-o", opt]
+    res = subprocess.run(cmd + [pdf], capture_output=True, text=True)
+    if res.returncode:
+        print(res.stderr.strip() or "printing failed", file=sys.stderr)
+        return 1
+    print(res.stdout.strip() or "Sent to the printer.")
+    return 0
 
 
 def _load(src: str) -> tuple[Project, list[str]]:
@@ -131,6 +159,27 @@ def main(argv=None):
     b.add_argument("--list", action="store_true", help="show the tracks, the drive and the disc, and stop")
     b.add_argument("--toc", metavar="FILE", help="also save the cdrdao TOC to FILE")
 
+    dp = sub.add_parser("disc", help="print straight onto printable discs (Canon disc tray, e.g. TS702a)")
+    dp.add_argument("source", nargs="*", help="project .json or album folder (several: every disc in turn); "
+                                              "not needed with --test")
+    dp.add_argument("-o", "--output", help="PDF file to write (one 120 mm page per disc)")
+    dp.add_argument("--print", dest="print_to", nargs="?", const="", metavar="PRINTER",
+                    help="send to a printer's disc tray (default printer if none given)")
+    dp.add_argument("--lp-option", action="append", default=[], metavar="NAME=VALUE",
+                    help="extra CUPS option, e.g. cupsPrintQuality=Normal to print faster (repeatable)")
+    dp.add_argument("--outer", type=float, metavar="MM",
+                    help=f"printable diameter ({DISC_OUTER_RANGE[0]:g}-{DISC_OUTER_RANGE[1]:g}, default 118)")
+    dp.add_argument("--inner", type=float, metavar="MM",
+                    help=f"unprinted hub diameter ({DISC_INNER_RANGE[0]:g}-{DISC_INNER_RANGE[1]:g}, default 41; "
+                         "hub-printable discs ~22)")
+    dp.add_argument("--offset", nargs=2, type=float, metavar=("X_MM", "Y_MM"),
+                    help="tray alignment: move the print right/down (negative: left/up)")
+    dp.add_argument("--copies", type=int, help="print each disc this many times")
+    dp.add_argument("--tone", type=float, metavar="PCT",
+                    help="tone correction for the disc's light, flat print, 0-100 (default 100; 0 = send the "
+                         "design unchanged, as vectors)")
+    dp.add_argument("--test", action="store_true", help="an alignment test page instead of the album art")
+
     cc = sub.add_parser("cutter", help="find the Cameo over Bluetooth and show its version and status")
     cc.add_argument("--device")
     cc.add_argument("--send", action="append", metavar="CMD",
@@ -198,25 +247,56 @@ def main(argv=None):
         if args.output:
             print(f"Wrote {args.output}")
         if args.print_to is not None:
-            import shutil
-            import subprocess
-            if not shutil.which("lp"):
-                print("lp (CUPS) not found; print the PDF from another program", file=sys.stderr)
-                return 1
-            cmd = ["lp", "-t", " + ".join(p.title or "CD insert" for p in projs),
-                   "-o", f"media={'A4' if o.paper == 'a4' else 'Letter'}",
-                   "-o", "print-scaling=none", "-o", "fit-to-page=false"]
-            if args.print_to:
-                cmd += ["-d", args.print_to]
-            for opt in args.lp_option:
-                cmd += ["-o", opt]
-            res = subprocess.run(cmd + [out], capture_output=True, text=True)
+            rc = _lp(out, " + ".join(p.title or "CD insert" for p in projs), args.print_to,
+                     [f"media={'A4' if o.paper == 'a4' else 'Letter'}"] + args.lp_option)
             if not args.output:
                 Path(out).unlink(missing_ok=True)
-            if res.returncode:
-                print(res.stderr.strip() or "printing failed", file=sys.stderr)
-                return 1
-            print(res.stdout.strip() or "Sent to the printer.")
+            return rc
+        return 0
+
+    if args.cmd == "disc":
+        from .model import Output
+        if not args.source and not args.test:
+            print("give an album folder or project, or --test", file=sys.stderr)
+            return 2
+        projs = []
+        for src in args.source:
+            proj, warns = _load(src)
+            for w in warns:
+                print(f"! {Path(src).name}: {w}", file=sys.stderr)
+            projs.append(proj)
+        o = projs[0].output if projs else Output()    # shared by every album in the batch
+        if args.outer is not None:
+            o.disc_outer_mm = args.outer
+        if args.inner is not None:
+            o.disc_inner_mm = args.inner
+        if args.offset:
+            o.disc_offset_x_mm, o.disc_offset_y_mm = args.offset
+        if args.copies:
+            o.disc_copies = args.copies
+        if args.tone is not None:
+            o.disc_tone = min(max(args.tone, 0.0), 100.0) / 100
+        if not args.output and args.print_to is None:
+            print("give -o FILE.pdf, --print, or both", file=sys.stderr)
+            return 2
+        import tempfile
+        out = args.output or tempfile.mkstemp(prefix="discdesign-disc-", suffix=".pdf")[1]
+        if args.test:
+            disc_test_page(out, o)
+        else:
+            render_disc_pdf(projs, out)
+        if args.output:
+            print(f"Wrote {args.output}")
+        if args.print_to is not None:
+            title = "Disc alignment test" if args.test else " + ".join(p.title or "Disc" for p in projs)
+            rc = _lp(out, title, args.print_to, DISC_LP_OPTIONS + args.lp_option)
+            if not args.output:
+                Path(out).unlink(missing_ok=True)
+            if rc == 0:
+                n = 1 if args.test else sum(len(p.discs) or 1 for p in projs) * max(1, o.disc_copies)
+                print(f"Wait for the printer to ask for the disc ({n} in all), then load each "
+                      "printable disc in the tray.")
+            return rc
         return 0
 
     if args.cmd == "cutter":

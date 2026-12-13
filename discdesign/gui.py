@@ -20,10 +20,18 @@ from . import __version__  # noqa: E402
 from .analyze import analyze_folder  # noqa: E402
 from .fonts import FAMILIES  # noqa: E402
 from .model import Disc, Project, Track, fmt_time  # noqa: E402
-from .render import (PIECES, calibration_page, duplex_test, preview_keys,  # noqa: E402
-                     render_pdf, render_preview_pdf)
+from .render import (DISC_INNER_RANGE, DISC_OUTER_RANGE, PIECES, calibration_page,  # noqa: E402
+                     disc_test_page, duplex_test, preview_keys, render_disc_pdf, render_pdf,
+                     render_preview_pdf)
 
 APP_ID = "io.github.MooseOnTehLoose.discdesign"
+
+# Disc tray job: the PPD page size and options of a Canon driverless queue
+# (the TS702a's IPP media-col-database: 120 x 120 mm, source and type "disc").
+DISC_PPD_SIZE = "120x120mm"
+# High quality: Normal prints discs much too light and flat (see cli.DISC_LP_OPTIONS).
+DISC_CUPS_OPTIONS = {"PageSize": DISC_PPD_SIZE, "InputSlot": "Disc", "MediaType": "Disc",
+                     "cupsPrintQuality": "High"}
 
 THEMES = {
     "Midnight": ("#101418", "#f2f2f2", "#e0a84a"),
@@ -184,6 +192,7 @@ class Window(Adw.ApplicationWindow):
         sec.append("Label Calibration Sheet…", "win.calibration")
         sec.append("Booklet Duplex Test Sheet…", "win.duplex-test")
         sec.append("Card Duplex Test Sheet…", "win.duplex-test-cards")
+        sec.append("Disc Tray Alignment Test…", "win.disc-test")
         menu.append_section(None, sec)
         sec = Gio.Menu()
         sec.append("Keyboard Shortcuts", "win.show-help-overlay")
@@ -198,6 +207,10 @@ class Window(Adw.ApplicationWindow):
         print_sec.append("Print Both Albums…", "win.print-both")
         print_sec.append("Print This Album Only…", "win.print-one")
         export_menu.append_section(None, print_sec)
+        disc_sec = Gio.Menu()
+        disc_sec.append("Export Printable Disc PDF…", "win.export-disc")
+        disc_sec.append("Print on Disc…", "win.print-disc")
+        export_menu.append_section(None, disc_sec)
         self.export_btn = Adw.SplitButton(label="Export PDF", action_name="win.export", menu_model=export_menu,
                                           tooltip_text="Export the selected pieces as a print-ready PDF (Ctrl+E)",
                                           dropdown_tooltip="More Export Options")
@@ -764,6 +777,36 @@ class Window(Adw.ApplicationWindow):
                    lambda v: setattr(out(), "label_copies", int(v)))
         g.add(Adw.ButtonRow(title="Save Calibration Sheet…", start_icon_name="document-save-symbolic",
                             action_name="win.calibration"))
+
+        g = Adw.PreferencesGroup(
+            title="Printable Discs",
+            description="Print straight onto inkjet-printable discs in a Canon disc tray (TS702a "
+                        "multi-purpose tray). Each disc of each album is one print. Send the job first; "
+                        "load the tray only when the printer asks for it. Nothing prints outside the "
+                        "printable diameter: ink past the disc's edge ends up on the tray.")
+        page.add(g)
+        self._spin(g, "Printable Diameter", *DISC_OUTER_RANGE, 0.5, 1, lambda: out().disc_outer_mm,
+                   lambda v: setattr(out(), "disc_outer_mm", v), "Millimetres across the outer edge (disc: 120)")
+        self._spin(g, "Hub Diameter", *DISC_INNER_RANGE, 0.5, 1, lambda: out().disc_inner_mm,
+                   lambda v: setattr(out(), "disc_inner_mm", v),
+                   "Unprinted centre, millimetres: about 41 for most discs, 22 for hub-printable ones")
+        self._spin(g, "Disc Offset X", -5, 5, 0.05, 2, lambda: out().disc_offset_x_mm,
+                   lambda v: setattr(out(), "disc_offset_x_mm", v), "Millimetres, + moves the print right")
+        self._spin(g, "Disc Offset Y", -5, 5, 0.05, 2, lambda: out().disc_offset_y_mm,
+                   lambda v: setattr(out(), "disc_offset_y_mm", v),
+                   "Millimetres, + moves the print down (away from TOP on the test)")
+        self._spin(g, "Copies of Each Disc", 1, 50, 1, 0, lambda: out().disc_copies,
+                   lambda v: setattr(out(), "disc_copies", int(v)))
+        self._spin(g, "Tone Correction", 0, 100, 5, 0, lambda: round(out().disc_tone * 100),
+                   lambda v: setattr(out(), "disc_tone", v / 100),
+                   "Percent. Discs print lighter and flatter than paper; this darkens the midtones "
+                   "to compensate (tuned on a Canon TS702a). The preview shows the design itself.")
+        g.add(Adw.ButtonRow(title="Print on Disc…", start_icon_name="printer-symbolic",
+                            action_name="win.print-disc"))
+        g.add(Adw.ButtonRow(title="Export Printable Disc PDF…", start_icon_name="document-save-symbolic",
+                            action_name="win.export-disc"))
+        g.add(Adw.ButtonRow(title="Print Alignment Test on Disc…", start_icon_name="printer-symbolic",
+                            action_name="win.print-disc-test"))
 
         page.add(Adw.PreferencesGroup(
             title="Printer Settings",
@@ -1448,6 +1491,10 @@ class Window(Adw.ApplicationWindow):
             ("duplex-test", lambda *_: self.export_duplex_test(), []),
             ("duplex-test-cards", lambda *_: self.export_duplex_test(cards=True), []),
             ("test-cut", lambda *_: self.test_cut(), []),
+            ("export-disc", lambda *_: self.export_disc(), []),
+            ("print-disc", lambda *_: self.print_disc(), []),
+            ("print-disc-test", lambda *_: self.print_disc(test=True), []),
+            ("disc-test", lambda *_: self.export_disc_test(), []),
         ]:
             act = Gio.SimpleAction.new(name, None)
             act.connect("activate", cb)
@@ -1698,7 +1745,7 @@ class Window(Adw.ApplicationWindow):
             threading.Thread(target=work, daemon=True).start()
         dlg.save(self, None, done)
 
-    def _snapshots(self, both: bool | None):
+    def _snapshots(self, both: bool | None, need_pieces=True):
         """Copies of the album(s) to render: the current one, or both (the
         default when two are loaded), sharing the current output settings."""
         loaded = self._loaded_slots()
@@ -1707,7 +1754,7 @@ class Window(Adw.ApplicationWindow):
         slots = loaded if both else [self.slot]
         if not slots or not slots[0].loaded:
             return None
-        if not self.proj.output.pieces:
+        if need_pieces and not self.proj.output.pieces:
             self.toast("Turn on at least one piece on the Print page.")
             self.pages.set_visible_child_name("print")
             return None
@@ -1736,21 +1783,59 @@ class Window(Adw.ApplicationWindow):
         if not snaps:
             return
         title = "  +  ".join(" - ".join(x for x in (sp.artist, sp.title) if x) or "CD insert" for sp in snaps)
+        a4 = self.proj.output.paper == "a4"
+        self._print_pdf(title, lambda path: render_pdf(snaps, path),
+                        Gtk.PaperSize.new(Gtk.PAPER_NAME_A4 if a4 else Gtk.PAPER_NAME_LETTER),
+                        {"PPDName": "A4" if a4 else "Letter", "Name": "iso_a4" if a4 else "na_letter"})
+
+    def print_disc(self, both: bool | None = None, test=False):
+        """Print each disc's art (or the alignment test) to the disc tray: a
+        120 mm square page, media source and type "Disc"."""
+        if test:
+            out = Project.from_dict({"output": self.proj.output.__dict__}).output
+            title, produce = "Disc alignment test", lambda path: disc_test_page(path, out)
+            n = 1
+        else:
+            snaps = self._snapshots(both, need_pieces=False)
+            if not snaps:
+                return
+            title = "  +  ".join(" - ".join(x for x in (sp.artist, sp.title) if x) or "Disc" for sp in snaps)
+            produce = lambda path: render_disc_pdf(snaps, path)  # noqa: E731
+            n = sum(len(sp.discs) or 1 for sp in snaps) * max(1, self.proj.output.disc_copies)
+        paper = Gtk.PaperSize.new_from_ppd(DISC_PPD_SIZE, "120 × 120 mm (disc)",
+                                           120 / 25.4 * 72, 120 / 25.4 * 72)
+        self._print_pdf(title, produce, paper,
+                        {"PPDName": DISC_PPD_SIZE, "Name": DISC_PPD_SIZE, "DisplayName": "120 × 120 mm",
+                         "Width": 120.0, "Height": 120.0},
+                        extra=DISC_CUPS_OPTIONS, key="_disc_print_settings",
+                        sent_msg=f"Sent to {{printer}}. Load the disc tray when the printer asks "
+                                 f"({n} disc{'s' if n > 1 else ''}).")
+
+    def _print_pdf(self, title, produce, paper, portal_setup, extra=None, key="_print_settings",
+                   sent_msg="Sent to {printer}."):
+        """Show the print dialog, render with produce(path), and send the PDF
+        to CUPS as is, at actual size. *extra* are CUPS options forced on
+        the job; settings are remembered per *key* between prints."""
+        extra = extra or {}
         if Path("/.flatpak-info").exists():
             # the runtime's GTK has no CUPS backend: print through the desktop portal
-            self._print_portal(snaps, title)
+            self._print_portal(title, produce, portal_setup, extra, sent_msg)
             return
         dlg = Gtk.PrintUnixDialog(title="Print", transient_for=self, modal=True)
         dlg.set_manual_capabilities(Gtk.PrintCapabilities.PAGE_SET | Gtk.PrintCapabilities.COPIES
                                     | Gtk.PrintCapabilities.COLLATE | Gtk.PrintCapabilities.REVERSE)
         dlg.set_embed_page_setup(False)
-        settings = getattr(self, "_print_settings", None) or Gtk.PrintSettings()
-        settings.set("cups-print-scaling", "none")    # actual size, never fit to page
-        settings.set("cups-fit-to-page", "false")
+        settings = getattr(self, key, None) or Gtk.PrintSettings()
+
+        def force(st):
+            st.set("cups-print-scaling", "none")    # actual size, never fit to page
+            st.set("cups-fit-to-page", "false")
+            for k, v in extra.items():
+                st.set(f"cups-{k}", v)
+        force(settings)
         dlg.set_settings(settings)
         setup = Gtk.PageSetup()
-        setup.set_paper_size(Gtk.PaperSize.new(Gtk.PAPER_NAME_A4 if self.proj.output.paper == "a4"
-                                               else Gtk.PAPER_NAME_LETTER))
+        setup.set_paper_size(paper)
         dlg.set_page_setup(setup)
 
         def response(d, resp):
@@ -1758,9 +1843,8 @@ class Window(Adw.ApplicationWindow):
             d.destroy()
             if resp != Gtk.ResponseType.OK or not printer:
                 return
-            settings.set("cups-print-scaling", "none")
-            settings.set("cups-fit-to-page", "false")
-            self._print_settings = settings
+            force(settings)
+            setattr(self, key, settings)
             if not printer.accepts_pdf():
                 self.toast(f"{printer.get_name()} doesn't accept PDF; use Export PDF instead.", timeout=6)
                 return
@@ -1772,7 +1856,7 @@ class Window(Adw.ApplicationWindow):
 
             def work():
                 try:
-                    render_pdf(snaps, path)
+                    produce(path)
                     err = None
                 except Exception as e:
                     err = e
@@ -1800,14 +1884,14 @@ class Window(Adw.ApplicationWindow):
                     if e:
                         self.toast(f"Printing failed: {e.message}", timeout=6)
                     else:
-                        self.toast(f"Sent to {printer.get_name()}.")
+                        self.toast(sent_msg.format(printer=printer.get_name()), timeout=8)
                 job.send(sent)
                 return False
             threading.Thread(target=work, daemon=True).start()
         dlg.connect("response", response)
         dlg.present()
 
-    def _print_portal(self, snaps, title):
+    def _print_portal(self, title, produce, portal_setup, extra, sent_msg):
         """Flatpak: org.freedesktop.portal.Print shows the desktop's print dialog
         (PreparePrint), then takes our PDF as a file descriptor (Print)."""
         import os
@@ -1842,11 +1926,10 @@ class Window(Adw.ApplicationWindow):
                 bus.signal_unsubscribe(sub_id[0])
                 self.toast(f"Printing failed: {e.message}", timeout=6)
 
-        paper = "iso_a4" if self.proj.output.paper == "a4" else "na_letter"
         settings = {"cups-print-scaling": GLib.Variant("s", "none"),
                     "cups-fit-to-page": GLib.Variant("s", "false")}
-        setup = {"PPDName": GLib.Variant("s", "A4" if paper == "iso_a4" else "Letter"),
-                 "Name": GLib.Variant("s", paper)}
+        settings.update({f"cups-{k}": GLib.Variant("s", v) for k, v in extra.items()})
+        setup = {k: GLib.Variant("d" if isinstance(v, float) else "s", v) for k, v in portal_setup.items()}
 
         def prepared(code, results):
             if code != 0:
@@ -1858,7 +1941,7 @@ class Window(Adw.ApplicationWindow):
 
             def work():
                 try:
-                    render_pdf(snaps, path)
+                    produce(path)
                     err = None
                 except Exception as e:
                     err = e
@@ -1878,7 +1961,7 @@ class Window(Adw.ApplicationWindow):
                 def done(code, _results):
                     self.print_btn.set_sensitive(True)
                     if code == 0:
-                        self.toast("Sent to the printer.")
+                        self.toast(sent_msg.format(printer="the printer"), timeout=8)
                     elif code == 2:
                         self.toast("Printing failed.", timeout=6)
                 request(("Print", "(ssha{sv})"), ["", title, idx, {"token": GLib.Variant("u", token)}],
@@ -1894,6 +1977,21 @@ class Window(Adw.ApplicationWindow):
         x, y = o.label_offset_x_mm, o.label_offset_y_mm
         self._save_pdf("Save Calibration Sheet", "avery8692-calibration.pdf",
                        lambda p: calibration_page(p, x, y), "Wrote {name}. Print it on plain paper.")
+
+    def export_disc(self, both: bool | None = None):
+        """Every disc of the album(s) as 120 mm pages for the disc tray."""
+        snaps = self._snapshots(both, need_pieces=False)
+        if not snaps:
+            return
+        names = [" - ".join(x for x in (sp.artist, sp.title) if x) or "disc" for sp in snaps]
+        name = "".join(ch for ch in " + ".join(names) if ch not in '/\\:*?"<>|') + " - printable disc.pdf"
+        self._save_pdf("Export Printable Disc PDF", name, lambda p: render_disc_pdf(snaps, p),
+                       "Wrote {name}. Print it to the disc tray at 100%, 120 × 120 mm.")
+
+    def export_disc_test(self):
+        out = Project.from_dict({"output": self.proj.output.__dict__}).output
+        self._save_pdf("Save Disc Tray Alignment Test", "disc-tray-alignment.pdf",
+                       lambda p: disc_test_page(p, out), "Wrote {name}. Print it on a spare printable disc.")
 
     def export_duplex_test(self, cards=False):
         paper = self.proj.output.paper
