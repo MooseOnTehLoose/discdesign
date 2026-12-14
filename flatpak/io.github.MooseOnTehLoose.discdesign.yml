@@ -11,6 +11,11 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --device=dri
+  # Look Up Online: credits and samples from MusicBrainz, biographies from Wikipedia
+  - --share=network
+  # Printing straight to the printer chosen for each job (inserts, disc labels, discs)
+  # without a dialog: the host's CUPS server
+  - --socket=cups
   # Album folders, images and save locations are chosen with the file chooser
   # portal, which also reaches network shares (SMB, SFTP, NFS, WebDAV).
   # Home access is kept so saved projects can find their artwork again when

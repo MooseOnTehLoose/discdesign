@@ -43,6 +43,7 @@ ROLE_LABELS = OrderedDict([
     ("mixer", "Mixed by"),
     ("mastering", "Mastered by"),
     ("remixer", "Remixed by"),
+    ("programming", "Programmed by"),
     ("performer", "Performers"),
 ])
 
@@ -59,6 +60,15 @@ TIPL_ROLES = {"producer": "producer", "engineer": "engineer", "mix": "mixer",
               "mixer": "mixer", "arranger": "arranger", "mastering": "mastering",
               "dj-mix": "mixer"}
 MP4_ROLES = {"\xa9wrt": "composer"}
+
+# MusicBrainz ids written by Picard and other taggers; tag names compared with
+# everything but letters removed ("MusicBrainz Album Id", "musicbrainz_albumid" ...)
+MBID_KEYS = {"musicbrainztrackid": "recording_id", "musicbrainzalbumid": "release_id",
+             "musicbrainzalbumartistid": "albumartist_id"}
+
+
+def _mbid_attr(name: str) -> str | None:
+    return MBID_KEYS.get(re.sub(r"[^a-z]", "", name.lower()))
 
 
 # ---------------------------------------------------------------- helpers
@@ -133,6 +143,7 @@ class TagInfo:
         self.length = 0.0
         self.roles: dict[str, list[str]] = defaultdict(list)
         self.picture: bytes | None = None
+        self.recording_id = self.release_id = self.albumartist_id = ""
 
 
 def read_tags(path: Path) -> TagInfo:
@@ -181,6 +192,11 @@ def _read_id3(tags, info: TagInfo):
             info.catalog = _first(txxx.text)
         elif desc in VORBIS_ROLES:
             info.roles[VORBIS_ROLES[desc]] += _split_names(_first(txxx.text))
+        elif _mbid_attr(desc):
+            setattr(info, _mbid_attr(desc), _first(txxx.text))
+    for ufid in tags.getall("UFID"):
+        if ufid.owner == "http://musicbrainz.org" and ufid.data:
+            info.recording_id = ufid.data.decode("ascii", "ignore").strip()
     for fid, role in ID3_ROLES.items():
         if t(fid):
             info.roles[role] += _split_names(t(fid))
@@ -221,6 +237,8 @@ def _read_mp4(tags, info: TagInfo):
                 info.label = val
             elif name in ("catalognumber",):
                 info.catalog = val
+            elif _mbid_attr(name):
+                setattr(info, _mbid_attr(name), val.strip())
     covr = tags.get("covr")
     if covr:
         info.picture = bytes(covr[0])
@@ -246,6 +264,9 @@ def _read_generic(tags, info: TagInfo):
             vals = items[key] if isinstance(items[key], list) else [items[key]]
             for v in vals:
                 info.roles[role] += _split_names(str(v))
+    for k in items:
+        if _mbid_attr(k) and _first(items[k]):
+            setattr(info, _mbid_attr(k), _first(items[k]))
     if "metadata_block_picture" in items:
         try:
             from mutagen.flac import Picture
@@ -421,7 +442,7 @@ def analyze_folder(folder: str | Path) -> tuple[Project, list[str]]:
             dnum = dnum or 1
             t = Track(number=inf.track or fnum, title=inf.title or ftitle,
                       artist=inf.artist or fartist, duration=inf.length,
-                      source=str(path.relative_to(folder)))
+                      source=str(path.relative_to(folder)), mbid=inf.recording_id)
             roles_per_track.append((t, dict(inf.roles)))
             discs.setdefault(dnum, Disc(number=dnum)).tracks.append(t)
             if inf.album:
@@ -430,7 +451,7 @@ def analyze_folder(folder: str | Path) -> tuple[Project, list[str]]:
                 artist_votes[inf.artist] += 1
             if inf.albumartist:
                 albumartist_votes[inf.albumartist] += 1
-            for k in ("date", "genre", "label", "copyright", "catalog"):
+            for k in ("date", "genre", "label", "copyright", "catalog", "release_id", "albumartist_id"):
                 v = getattr(inf, k)
                 if v:
                     meta[k][v] += 1
@@ -443,6 +464,8 @@ def analyze_folder(folder: str | Path) -> tuple[Project, list[str]]:
         proj.genre = top(meta["genre"])
         proj.label = top(meta["label"])
         proj.catalog = top(meta["catalog"])
+        proj.mbid = top(meta["release_id"])
+        proj.artist_mbid = top(meta["albumartist_id"])
         if meta["copyright"]:
             proj.credits.append(top(meta["copyright"]))
 

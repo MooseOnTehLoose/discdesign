@@ -2,6 +2,8 @@
 
   discdesign gui [FOLDER|PROJECT.json]        open the editor
   discdesign analyze FOLDER [-o project.json]  scan a folder and save a project
+  discdesign samples PROJECT.json [COPIED_PAGE.txt]   samples from a copied WhoSampled album page
+  discdesign lookup PROJECT.json|FOLDER [-o project.json]   credits, samples, bio from MusicBrainz/Wikipedia
   discdesign render PROJECT.json|FOLDER [SECOND_ALBUM] -o out.pdf [--pieces ...]
   discdesign calibrate [-o avery8692-test.pdf] [--x MM --y MM]
   discdesign cut SOURCE... --list | --page N [--dry-run FILE]   Silhouette Cameo print & cut
@@ -13,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import time
 from pathlib import Path
@@ -67,6 +70,8 @@ def _summary(proj: Project, warnings: list[str]):
             print(f"    {t.number:>2}. {t.title}{extra}  {fmt_time(t.duration)}")
             if t.credits:
                 print(f"        {t.credits}")
+            if t.samples:
+                print(f"        Samples {'; '.join(t.samples)}")
     for k in ("front", "back", "inside", "disc"):
         v = getattr(proj.images, k)
         if v:
@@ -90,6 +95,24 @@ def main(argv=None):
     a = sub.add_parser("analyze", help="scan an album folder and write a project file")
     a.add_argument("folder")
     a.add_argument("-o", "--output", help="project .json to write (default: print summary only)")
+
+    lk = sub.add_parser("lookup", help="add credits, samples and an artist biography from "
+                                         "MusicBrainz and Wikipedia")
+    lk.add_argument("source", help="project .json (updated in place unless -o) or album folder")
+    lk.add_argument("-o", "--output", help="project .json to write")
+    lk.add_argument("--no-bio", action="store_true", help="don't look for a biography")
+    lk.add_argument("--replace-bio", action="store_true",
+                    help="replace a biography the project already has")
+    lk.add_argument("--bio-sources", metavar="SRC,SRC",
+                    help="biography sources to try, in order, from wikipedia, lastfm, discogs, librefm "
+                         "(default: those switched on in the GUI's Preferences; lastfm and discogs "
+                         "need the key/token set there)")
+
+    sp = sub.add_parser("samples", help="add samples from text copied off a WhoSampled album page")
+    sp.add_argument("project", help="project .json (updated in place)")
+    sp.add_argument("file", nargs="?", default="-",
+                    help="the copied page, as text or HTML (e.g. wl-paste -t text/html > page.html, which "
+                         "keeps the links); default: read it from standard input")
 
     r = sub.add_parser("render", help="render a project (or folder) to PDF")
     r.add_argument("source", nargs="+",
@@ -228,6 +251,66 @@ def main(argv=None):
         if args.output:
             proj.save(args.output)
             print(f"Saved project to {args.output}")
+        return 0
+
+    if args.cmd == "lookup":
+        from . import lookup
+        proj, warns = _load(args.source)
+        out = args.output or (args.source if args.source.endswith(".json") else None)
+        if not out:
+            print("give -o PROJECT.json to save what is found", file=sys.stderr)
+            return 2
+
+        def progress(_f, msg):
+            if msg:
+                print(f"  {msg}", file=sys.stderr)
+        try:
+            from .settings import AppSettings
+            prefs = AppSettings.load()
+            sources = ([x.strip() for x in args.bio_sources.split(",") if x.strip()]
+                       if args.bio_sources else prefs.bio_sources())
+            found = lookup.lookup(proj, bio=not args.no_bio, progress=progress, bio_sources=sources,
+                                  keys={"lastfm": prefs.lastfm_api_key, "discogs": prefs.discogs_token})
+        except lookup.OnlineError as e:
+            print(f"lookup failed: {e}", file=sys.stderr)
+            return 1
+        added = lookup.apply(proj, found, replace_bio=args.replace_bio)
+        for n in found.notes:
+            print(n)
+        print("Added " + ", ".join(added) + "." if added else "Nothing new found.")
+        _summary(proj, warns)
+        if proj.bio:
+            print("  About the artist:\n    " + proj.bio.replace("\n", "\n    "))
+        for src in proj.sources:
+            print(f"  Source: {src}")
+        proj.save(out)
+        print(f"Saved project to {out}")
+        return 0
+
+    if args.cmd == "samples":
+        from . import lookup
+        if not args.project.endswith(".json"):
+            print("give a saved project .json (the samples are stored in it)", file=sys.stderr)
+            return 2
+        proj = Project.load(args.project)
+        text = sys.stdin.read() if args.file == "-" else Path(args.file).read_text(encoding="utf-8")
+        is_html = bool(re.search(r"<(?:a|div|li|section|html|meta)\b", text[:5000], re.I))
+        page = lookup.parse_whosampled(html=text) if is_html else lookup.parse_whosampled(text)
+        m = lookup.match_samples(proj, page)
+        tracks = proj.all_tracks
+        if m.other_artist:
+            print(f"  ! this page is for {m.other_artist}, not {proj.artist}")
+        for i in sorted(m.found):
+            print(f"  {tracks[i].number:>2}. {tracks[i].title}: {'; '.join(x for x, _ in m.found[i])}")
+        for t in m.unmatched:
+            print(f"  ! not on this album: {t}")
+        n = lookup.add_samples(proj, m, page)
+        if page.album_url:
+            print(f"  samples page (QR code): {proj.samples_url}")
+        if n:
+            lookup._add_source(proj, "Samples: WhoSampled")
+        proj.save(args.project)   # links may be new even when the samples aren't
+        print(f"Added {n} sample{'s' if n != 1 else ''} to {args.project}.")
         return 0
 
     if args.cmd == "render":

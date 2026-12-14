@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Callable
@@ -22,7 +23,7 @@ from reportlab.pdfgen.canvas import FILL_EVEN_ODD
 from reportlab.pdfgen.canvas import Canvas as _RLCanvas
 
 from . import fonts
-from .model import Disc, Project, fmt_time
+from .model import Disc, ElementStyle, Project, fmt_time
 
 # ------------------------------------------------------------------ geometry (mm)
 
@@ -71,24 +72,133 @@ def stringWidth(text, font, size):
     return sum(_rl_stringWidth(seg, f, size) for seg, f in fonts.runs(text, font))
 
 
+class TextColor(Color):
+    """A project's text colour, carrying the style's outline or box (Style.text_effect):
+    any text the canvas draws in it gets that effect."""
+
+    def __init__(self, base: Color, effect="none", effect_color: Color | None = None, alpha=None,
+                 box_shape="rounded"):
+        super().__init__(base.red, base.green, base.blue, base.alpha if alpha is None else alpha)
+        self.effect = effect if effect in ("outline", "box") else "none"
+        self.effect_color = effect_color or Color(0, 0, 0)
+        self.box_shape = "square" if box_shape == "square" else "rounded"
+
+
+OUTLINE_W = 0.2     # outline stroke, x font size (half of it shows outside the letters)
+BOX_PAD = 0.28      # box padding round the text, x font size
+
+
 class Canvas(_RLCanvas):
     """Canvas that draws each run of a string in a font that has its glyphs
-    (e.g. Japanese track titles fall back to a CJK font)."""
+    (e.g. Japanese track titles fall back to a CJK font), with the outline or box
+    of the current fill colour's text effect (see TextColor)."""
+
+    no_effect = False   # set while drawing text that brings its own (e.g. curved disc text)
+
+    _dd_els: list = None    # the design elements being drawn (innermost last): see element()
+    _dd_labels: list = None  # if set, collects each finished page's _dd_page_label
+    _dd_pages: list = None   # if set, collects {"label", "side", "flip"} for each page
+    _dd_page_label = ""
+    _dd_page_side = ""       # front | back of a two-sided sheet ("" = one-sided)
+    _dd_page_flip = ""       # long | short: the edge the sheet turns over on
+
+    def showPage(self):
+        if self._dd_labels is not None:
+            self._dd_labels.append(self._dd_page_label)
+        if self._dd_pages is not None:
+            self._dd_pages.append({"label": self._dd_page_label, "side": self._dd_page_side,
+                                   "flip": self._dd_page_flip})
+        self._dd_page_label = self._dd_page_side = self._dd_page_flip = ""
+        super().showPage()
+
+    def _box_square(self) -> bool:
+        """The current text's box has square corners (the element's choice, else the album's)."""
+        el = self._dd_els[-1] if self._dd_els else None
+        if el is not None and el.box_shape:
+            return el.box_shape == "square"
+        return getattr(getattr(self, "_fillColorObj", None), "box_shape", "rounded") == "square"
+
+    def _effect(self):
+        col = getattr(self, "_fillColorObj", None)
+        el = self._dd_els[-1] if self._dd_els else None
+        if self.no_effect or not isinstance(col, TextColor):
+            return "none", None
+        effect, ecol = col.effect, col.effect_color
+        if el is not None:
+            effect = el.effect or effect
+            ecol = el.effect_color or ecol
+        return effect, ecol
+
+    def dd_box(self, x, y, w, h):
+        """Record that the current element covers this box (in the current coordinates)."""
+        if not self._dd_els:
+            return
+        m = self._currentMatrix
+        for px, py in ((x, y), (x + w, y), (x, y + h), (x + w, y + h)):
+            self._dd_els[-1].extend(m[0] * px + m[2] * py + m[4], m[1] * px + m[3] * py + m[5])
 
     def _runs_draw(self, x, y, text, anchor, **kw):
+        el = self._dd_els[-1] if self._dd_els else None
+        if el is not None and (el.font_map or el.text_color is not None):
+            old_font, old_fill = (self._fontname, self._fontsize), self._fillColorObj
+            if el.font_map:
+                self.setFont(el.font_map.get(self._fontname, self._fontname), self._fontsize)
+            if el.text_color is not None and isinstance(old_fill, Color):
+                self.setFillColor(TextColor(el.text_color, getattr(old_fill, "effect", "none"),
+                                            getattr(old_fill, "effect_color", None),
+                                            alpha=getattr(old_fill, "alpha", 1),
+                                            box_shape=getattr(old_fill, "box_shape", "rounded")))
+            try:
+                return self._runs_draw_plain(x, y, text, anchor, **kw)
+            finally:
+                self.setFont(*old_font)
+                self.setFillColor(old_fill)
+        return self._runs_draw_plain(x, y, text, anchor, **kw)
+
+    def _runs_draw_plain(self, x, y, text, anchor, **kw):
         font, size = self._fontname, self._fontsize
         parts = fonts.runs(text, font)
-        if len(parts) == 1 and parts[0][1] == font:
-            draw = {"l": super().drawString, "r": super().drawRightString,
-                    "c": super().drawCentredString}[anchor]
-            return draw(x, y, text, **kw)
         total = sum(_rl_stringWidth(seg, f, size) for seg, f in parts)
         x0 = x - (total if anchor == "r" else total / 2 if anchor == "c" else 0)
+        if text.strip():
+            self.dd_box(x0, y - size * 0.25, total, size * 0.98)
+        effect, ecol = self._effect() if text.strip() else ("none", None)
+        if effect == "box":
+            pad = size * BOX_PAD
+            self.saveState()
+            self.setFillColor(ecol)
+            bx, by, bw, bh = x0 - pad, y - size * 0.25 - pad * 0.6, total + 2 * pad, size * 0.98 + pad * 1.2
+            if self._box_square():
+                self.rect(bx, by, bw, bh, stroke=0, fill=1)
+            else:
+                self.roundRect(bx, by, bw, bh, pad * 0.5, stroke=0, fill=1)
+            self.restoreState()
+        if effect == "outline":
+            self.saveState()
+            self.setStrokeColor(ecol)
+            self.setLineWidth(size * OUTLINE_W)
+            self.setLineJoin(1)
+            self._segments(x0, y, parts, size, mode=1)
+            self.restoreState()
+        if len(parts) == 1 and parts[0][1] == font:
+            return super().drawString(x0, y, text, **kw)
+        self._segments(x0, y, parts, size)
+        self.setFont(font, size)
+
+    def _segments(self, x0, y, parts, size, mode=0):
+        """Draw the font runs from x0; text render mode 1 strokes them (the outline)."""
+        if mode:
+            t = self.beginText(x0, y)
+            t.setTextRenderMode(mode)
+            for seg, f in parts:
+                t.setFont(f, size)
+                t.textOut(seg)
+            self.drawText(t)
+            return
         for seg, f in parts:
             self.setFont(f, size)
             super().drawString(x0, y, seg)
             x0 += _rl_stringWidth(seg, f, size)
-        self.setFont(font, size)
 
     def drawString(self, x, y, text, *a, **kw):
         return self._runs_draw(x, y, text, "l")
@@ -193,13 +303,137 @@ class Ctx:
         self.p = proj
         s = proj.style
         self.reg, self.bold, self.ital, self.boldital = fonts.family(s.font)
-        self.bg, self.fg, self.accent = _col(s.background), _col(s.text), _col(s.accent)
-        self.muted = Color(self.fg.red, self.fg.green, self.fg.blue, 0.72)
+        self.bg = _col(s.background)
+        ecol = _col(s.effect_color)
+        self.fg = TextColor(_col(s.text), s.text_effect, ecol, box_shape=s.box_shape)
+        self.accent = TextColor(_col(s.accent), s.text_effect, ecol, box_shape=s.box_shape)
+        self.muted = TextColor(self.fg, s.text_effect, ecol, alpha=0.72, box_shape=s.box_shape)
         self.bleed = proj.output.bleed_mm * mm
+        self.album = None   # which loaded album this is (preview hit-testing)
 
     def veil(self, alpha=None):
         a = self.p.style.image_dim if alpha is None else alpha
         return Color(self.bg.red, self.bg.green, self.bg.blue, max(0.0, min(1.0, a)))
+
+
+# ------------------------------------------------------------------ design elements
+# Every piece of the design (a title, the track list, the QR code ...) is drawn inside
+# element(c, ctx, name, x, y). Its ElementStyle (Style.elements) moves it, scales it about
+# (x, y), and changes its font, colour, outline or visibility; and the canvas records the
+# box it covered, so the preview can tell which element is under the mouse.
+
+ELEMENT_LABELS = {
+    "front.title": "Title", "front.artist": "Artist", "front.year": "Year", "front.bar": "Accent bar",
+    "back.artist": "Artist", "back.title": "Title", "back.rule": "Divider line",
+    "back.footer": "Footer (℗, catalogue, time)", "back.credits": "Album credits",
+    "back.tracklist": "Track list",
+    "notes.credits_head": "“CREDITS” heading", "notes.credits": "Credits",
+    "notes.notes_head": "“NOTES” heading", "notes.notes": "Notes", "notes.placeholder": "Title",
+    "bio.artist": "Artist", "bio.title": "Title", "bio.heading": "“ABOUT THE ARTIST” heading",
+    "bio.text": "Biography", "bio.footer": "Footer (℗, catalogue, time)",
+    "bio.sources": "Source lines", "bio.qr": "Samples QR code",
+    "bio.bandcamp_qr": "Bandcamp QR code",
+    "spine.text": "Spine text", "spine.catalog": "Spine catalogue number",
+    "title": "Title", "artist": "Artist", "ring": "Accent ring", "number": "Disc number",
+    "subtitle": "Disc title", "tracks": "Track list",
+}
+SCOPE_LABELS = {
+    "booklet_out": "Booklet outside", "booklet_in": "Booklet inside", "card_front": "Front card",
+    "card_back": "Card back", "tray": "Tray card", "slim": "Slim insert", "disc": "Disc label",
+}
+
+
+def element_label(eid: str) -> tuple[str, str]:
+    """('Track list', 'Tray card') for 'tray/back.tracklist'."""
+    scope, _, name = eid.rpartition("/")
+    base = scope.split(":")[0]
+    where = SCOPE_LABELS.get(base, base)
+    if ":" in scope:
+        where += {"left": ", left spine", "right": ", right spine"}.get(scope.split(":")[1], "")
+    return ELEMENT_LABELS.get(name, name), where
+
+
+class _El:
+    """An element being drawn: its overrides, and the box it covers (page points)."""
+
+    def __init__(self, eid: str, es: ElementStyle, ctx: "Ctx"):
+        self.eid, self.es = eid, es
+        self.box = None
+        self.font_map = {}
+        if es.font and es.font != ctx.p.style.font:
+            new = fonts.family(es.font)
+            self.font_map = dict(zip((ctx.reg, ctx.bold, ctx.ital, ctx.boldital), new))
+        self.text_color = _col(es.color) if es.color else None
+        self.effect = es.effect if es.effect in ("none", "outline", "box") else ""
+        self.effect_color = _col(es.effect_color) if es.effect_color else None
+        self.box_shape = es.box_shape if es.box_shape in ("rounded", "square") else ""
+
+    def color(self, default):
+        """The colour for a non-text part (a line, a ring): the element's own if it has one."""
+        return self.text_color if self.text_color is not None else default
+
+    def extend(self, x, y):
+        b = self.box
+        self.box = (x, y, x, y) if b is None else (min(b[0], x), min(b[1], y), max(b[2], x), max(b[3], y))
+
+
+@contextmanager
+def element(c: "Canvas", ctx: "Ctx", name: str, x: float, y: float):
+    """Draw one design element (see above); (x, y) is where it scales from."""
+    scope = getattr(c, "_dd_scope", "")
+    eid = f"{scope}/{name}" if scope else name
+    es = ctx.p.style.element(eid)
+    el = _El(eid, es, ctx)
+    parent_els = c._dd_els or []
+    c._dd_els = parent_els + [el]
+    c.saveState()
+    mark = len(c._code)
+    try:
+        if es.dx or es.dy:   # mm in the piece's frame -> the current coordinates
+            fa, fb, fc, fd = (getattr(c, "_dd_frame", None) or (1, 0, 0, 1, 0, 0))[:4]
+            px, py = fa * es.dx * mm + fc * es.dy * mm, fb * es.dx * mm + fd * es.dy * mm
+            a, b, cc, d = c._currentMatrix[:4]
+            det = a * d - b * cc or 1.0
+            c.translate((d * px - cc * py) / det, (-b * px + a * py) / det)
+        if es.scale and abs(es.scale - 1) > 1e-6:
+            c.translate(x, y)
+            c.scale(es.scale, es.scale)
+            c.translate(-x, -y)
+        yield el
+    finally:
+        if es.hidden:
+            del c._code[mark:]          # drawn only to measure it: leave it out of the page
+        c.restoreState()
+        c._dd_els = parent_els
+        if parent_els and el.box:       # a nested element is part of its parent's box too
+            for px, py in ((el.box[0], el.box[1]), (el.box[2], el.box[3])):
+                parent_els[-1].extend(px, py)
+        hits = getattr(c, "_dd_hits", None)
+        if hits is not None and el.box:
+            hits.append({"id": eid, "page": c.getPageNumber(), "box": el.box,
+                         "album": getattr(ctx, "album", None), "hidden": es.hidden,
+                         "frame": tuple((getattr(c, "_dd_frame", None) or (1, 0, 0, 1, 0, 0))[:4])})
+            if es.hidden:               # the preview shows where a hidden element would be
+                c.saveState()
+                c.setStrokeColor(Color(1, 0.3, 0.3, 0.8))
+                c.setLineWidth(0.6)
+                c.setDash(2, 2)
+                c.setFillColor(Color(1, 0.3, 0.3, 0.12))
+                bx0, by0, bx1, by1 = el.box
+                ia, ib, ic, id_, ie, if_ = c._currentMatrix
+                det = ia * id_ - ib * ic or 1.0
+
+                def inv(px, py):
+                    px, py = px - ie, py - if_
+                    return (id_ * px - ic * py) / det, (-ib * px + ia * py) / det
+                pts = [inv(bx0, by0), inv(bx1, by0), inv(bx1, by1), inv(bx0, by1)]
+                path = c.beginPath()
+                path.moveTo(*pts[0])
+                for pt in pts[1:]:
+                    path.lineTo(*pt)
+                path.close()
+                c.drawPath(path, stroke=1, fill=1)
+                c.restoreState()
 
 
 # ------------------------------------------------------------------ track list
@@ -229,6 +463,8 @@ def _tracklist_items(ctx: Ctx, discs: list[Disc], with_credits: bool,
                                t.artist))
             if with_credits and t.credits and ctx.p.style.show_track_credits:
                 items.append(_Item("credit", t.credits))
+            if with_credits and t.samples and ctx.p.style.show_track_credits:
+                items.append(_Item("credit", "Samples " + "; ".join(t.samples)))
     return items
 
 
@@ -258,13 +494,29 @@ def _split_columns(items, s, ncols):
 def draw_tracklist(c: Canvas, ctx: Ctx, discs, x, y_top, w, h, max_size=10.5,
                    min_size=4.5, with_credits=True, align_center=False, headers=True):
     """Draw the track list inside the box (points), shrinking / splitting to fit."""
-    items = _tracklist_items(ctx, discs, with_credits, headers)
-    if not items:
+    base = _tracklist_items(ctx, discs, with_credits, headers)
+    if not base:
         return
     gutter = 5 * mm
 
+    def layout(s, ncols):
+        """The items with credit lines wrapped to the column (at most 3 lines each)."""
+        col_w = (w - gutter * (ncols - 1)) / ncols
+        indent = max([stringWidth(i.num, ctx.reg, s) for i in base if i.kind == "track"] or [0]) + s * 0.55
+        fs = s * 0.76
+        out = []
+        for it in base:
+            if it.kind != "credit":
+                out.append(it)
+                continue
+            lines = simpleSplit(it.text, ctx.ital, fs, max(10, col_w - indent)) or [it.text]
+            if len(lines) > 3:
+                lines = lines[:2] + [ellipsize(" ".join(lines[2:]), ctx.ital, fs, col_w - indent)]
+            out += [_Item("credit", ln) for ln in lines]
+        return out
+
     def fits(s, ncols):
-        cols = _split_columns(items, s, ncols)
+        cols = _split_columns(layout(s, ncols), s, ncols)
         return max(sum(_item_h(i, s) for i in col) for col in cols) <= h
 
     sizes = [max_size - 0.25 * k for k in range(int((max_size - min_size) / 0.25) + 1)]
@@ -277,6 +529,7 @@ def draw_tracklist(c: Canvas, ctx: Ctx, discs, x, y_top, w, h, max_size=10.5,
     else:
         plan = (min_size, 2 if w > 60 * mm else 1)
     s, ncols = plan
+    items = layout(s, ncols)
     cols = _split_columns(items, s, ncols)
     col_w = (w - gutter * (ncols - 1)) / ncols
     num_w = max(stringWidth(i.num, ctx.reg, s) for i in items if i.kind == "track") if any(
@@ -419,40 +672,47 @@ def panel_front(c: Canvas, ctx: Ctx, x, y, w, h, bleed_edges=(True, True, True, 
     m = 8 * mm
     if not has_img:
         # typographic cover
-        c.setFillColor(ctx.accent)
-        c.rect(x + m, y + h - m - 1.2 * mm, 18 * mm, 1.2 * mm, stroke=0, fill=1)
+        with element(c, ctx, "front.bar", x + m, y + h - m) as el:
+            c.setFillColor(el.color(ctx.accent))
+            c.rect(x + m, y + h - m - 1.2 * mm, 18 * mm, 1.2 * mm, stroke=0, fill=1)
+            c.dd_box(x + m, y + h - m - 1.2 * mm, 18 * mm, 1.2 * mm)
         tw = w - 2 * m
         artist = (p.artist or "").upper()
         s = fit_size(artist, ctx.bold, 15, tw)
-        c.setFillColor(ctx.fg)
-        c.setFont(ctx.bold, s)
-        c.drawString(x + m, y + h - m - 9 * mm, artist)
+        with element(c, ctx, "front.artist", x + m, y + h - m - 9 * mm):
+            c.setFillColor(ctx.fg)
+            c.setFont(ctx.bold, s)
+            c.drawString(x + m, y + h - m - 9 * mm, artist)
         title_lines = simpleSplit(p.title or "Untitled", ctx.bold, 30, tw)
         ts = 30
         while len(title_lines) > 3 and ts > 14:
             ts -= 1
             title_lines = simpleSplit(p.title or "Untitled", ctx.bold, ts, tw)
-        c.setFillColor(ctx.accent)
-        c.setFont(ctx.bold, ts)
-        ty = y + m + (len(title_lines) - 1) * ts * 1.08 + 4 * mm
-        for ln in title_lines:
-            c.drawString(x + m, ty, ln)
-            ty -= ts * 1.08
+        with element(c, ctx, "front.title", x + m, y + m + 4 * mm):
+            c.setFillColor(ctx.accent)
+            c.setFont(ctx.bold, ts)
+            ty = y + m + (len(title_lines) - 1) * ts * 1.08 + 4 * mm
+            for ln in title_lines:
+                c.drawString(x + m, ty, ln)
+                ty -= ts * 1.08
         if p.year:
-            c.setFillColor(ctx.muted)
-            c.setFont(ctx.reg, 8)
-            c.drawRightString(x + w - m, y + h - m - 9 * mm, p.year)
+            with element(c, ctx, "front.year", x + w - m, y + h - m - 9 * mm):
+                c.setFillColor(ctx.muted)
+                c.setFont(ctx.reg, 8)
+                c.drawRightString(x + w - m, y + h - m - 9 * mm, p.year)
         return
     if p.style.title_on_front:
         tw = w - 2 * m
         ts = fit_size(p.title, ctx.bold, 20, tw, 9)
-        c.setFillColor(ctx.fg)
-        c.setFont(ctx.bold, ts)
-        c.drawString(x + m, y + m + 6 * mm, p.title)
-        c.setFillColor(ctx.accent)
+        with element(c, ctx, "front.title", x + m, y + m + 6 * mm):
+            c.setFillColor(ctx.fg)
+            c.setFont(ctx.bold, ts)
+            c.drawString(x + m, y + m + 6 * mm, p.title)
         as_ = fit_size(p.artist, ctx.reg, 11, tw, 7)
-        c.setFont(ctx.reg, as_)
-        c.drawString(x + m, y + m, p.artist)
+        with element(c, ctx, "front.artist", x + m, y + m):
+            c.setFillColor(ctx.accent)
+            c.setFont(ctx.reg, as_)
+            c.drawString(x + m, y + m, p.artist)
 
 
 def panel_back_info(c: Canvas, ctx: Ctx, x, y, w, h, image="", tracklist=True,
@@ -464,35 +724,42 @@ def panel_back_info(c: Canvas, ctx: Ctx, x, y, w, h, image="", tracklist=True,
     top = y + h - m
     if header:
         s = fit_size(p.artist, ctx.bold, 12, w - 2 * m)
-        c.setFillColor(ctx.accent)
-        c.setFont(ctx.bold, s)
-        c.drawString(x + m, top - s, p.artist)
+        with element(c, ctx, "back.artist", x + m, top - s):
+            c.setFillColor(ctx.accent)
+            c.setFont(ctx.bold, s)
+            c.drawString(x + m, top - s, p.artist)
         top -= s * 1.25
         ts = fit_size(p.title, ctx.reg, 10, w - 2 * m)
-        c.setFillColor(ctx.fg)
-        c.setFont(ctx.reg, ts)
-        c.drawString(x + m, top - ts, p.title)
+        with element(c, ctx, "back.title", x + m, top - ts):
+            c.setFillColor(ctx.fg)
+            c.setFont(ctx.reg, ts)
+            c.drawString(x + m, top - ts, p.title)
         top -= ts * 1.3 + 2.5 * mm
-        c.setStrokeColor(ctx.accent)
-        c.setLineWidth(0.6)
-        c.line(x + m, top, x + w - m, top)
+        with element(c, ctx, "back.rule", x + m, top) as el:
+            c.setStrokeColor(el.color(ctx.accent))
+            c.setLineWidth(0.6)
+            c.line(x + m, top, x + w - m, top)
+            c.dd_box(x + m, top - 1, w - 2 * m, 2)
         top -= 3 * mm
     footer = _footer_line(p)
     bottom = y + m
     if footer:
         fs = fit_size(footer, ctx.reg, 6.5, w - 2 * m, 4)
-        c.setFillColor(ctx.muted)
-        c.setFont(ctx.reg, fs)
-        c.drawString(x + m, bottom, footer)
+        with element(c, ctx, "back.footer", x + m, bottom):
+            c.setFillColor(ctx.muted)
+            c.setFont(ctx.reg, fs)
+            c.drawString(x + m, bottom, footer)
         bottom += fs * 2
     if credits and p.credits:
         ch = min((top - bottom) * 0.3, 22 * mm)
-        draw_paragraphs(c, ctx, p.credits, x + m, bottom + ch, w - 2 * m, ch,
-                        max_size=6.5, min_size=4.5, color=ctx.muted, leading=1.25)
+        with element(c, ctx, "back.credits", x + m, bottom + ch):
+            draw_paragraphs(c, ctx, p.credits, x + m, bottom + ch, w - 2 * m, ch,
+                            max_size=6.5, min_size=4.5, color=ctx.muted, leading=1.25)
         bottom += ch + 2 * mm
     if tracklist:
-        draw_tracklist(c, ctx, p.discs, x + m, top, w - 2 * m, top - bottom,
-                       with_credits=not credits)
+        with element(c, ctx, "back.tracklist", x + m, top):
+            draw_tracklist(c, ctx, p.discs, x + m, top, w - 2 * m, top - bottom,
+                           with_credits=not credits)
 
 
 def panel_credits(c: Canvas, ctx: Ctx, x, y, w, h, image="", edges=(False, True, True, True)):
@@ -501,52 +768,145 @@ def panel_credits(c: Canvas, ctx: Ctx, x, y, w, h, image="", edges=(False, True,
     m = 9 * mm
     _art_background(c, ctx, image, x, y, w, h, edges, max(p.style.image_dim, 0.6))
     top = y + h - m
-    c.setFillColor(ctx.accent)
-    c.setFont(ctx.bold, 9)
     lines_avail = h - 2 * m
     if p.credits:
-        c.drawString(x + m, top - 9, "CREDITS")
+        with element(c, ctx, "notes.credits_head", x + m, top - 9):
+            c.setFillColor(ctx.accent)
+            c.setFont(ctx.bold, 9)
+            c.drawString(x + m, top - 9, "CREDITS")
         top -= 9 * 1.8
         share = 0.55 if p.notes else 1.0
-        used = draw_paragraphs(c, ctx, p.credits, x + m, top, w - 2 * m,
-                               lines_avail * share - 16, max_size=8, min_size=4.5, leading=1.35)
+        with element(c, ctx, "notes.credits", x + m, top):
+            used = draw_paragraphs(c, ctx, p.credits, x + m, top, w - 2 * m,
+                                   lines_avail * share - 16, max_size=8, min_size=4.5, leading=1.35)
         top -= used + 5 * mm
     if p.notes:
-        c.setFillColor(ctx.accent)
-        c.setFont(ctx.bold, 9)
-        c.drawString(x + m, top - 9, "NOTES")
+        with element(c, ctx, "notes.notes_head", x + m, top - 9):
+            c.setFillColor(ctx.accent)
+            c.setFont(ctx.bold, 9)
+            c.drawString(x + m, top - 9, "NOTES")
         top -= 9 * 1.8
-        draw_paragraphs(c, ctx, p.notes.splitlines(), x + m, top, w - 2 * m, top - (y + m),
-                        max_size=8, min_size=4.5, leading=1.35)
+        with element(c, ctx, "notes.notes", x + m, top):
+            draw_paragraphs(c, ctx, p.notes.splitlines(), x + m, top, w - 2 * m, top - (y + m),
+                            max_size=8, min_size=4.5, leading=1.35)
     if not p.credits and not p.notes:
-        c.setFillColor(ctx.muted)
-        c.setFont(ctx.ital, 9)
-        c.drawCentredString(x + w / 2, y + h / 2, p.title or "")
+        with element(c, ctx, "notes.placeholder", x + w / 2, y + h / 2):
+            c.setFillColor(ctx.muted)
+            c.setFont(ctx.ital, 9)
+            c.drawCentredString(x + w / 2, y + h / 2, p.title or "")
+
+
+def _sources_block(c: Canvas, ctx: Ctx, sources: list[str], x, y_bottom, w) -> float:
+    """Attribution lines (e.g. Wikipedia's licence), small and centred, upwards from
+    *y_bottom*. Returns the height used."""
+    fs = 5.0
+    lines = [ln for src in sources if src.strip() for ln in simpleSplit(src, ctx.reg, fs, w)]
+    c.setFillColor(ctx.muted)
+    c.setFont(ctx.reg, fs)
+    for k, ln in enumerate(reversed(lines)):
+        c.drawCentredString(x + w / 2, y_bottom + k * fs * 1.3, ln)
+    return len(lines) * fs * 1.3
+
+
+QR_MM = 15.0    # the samples QR code, white quiet zone included: scans from a booklet at arm's length
+
+
+def draw_qr(c: Canvas, url: str, x, y, size):
+    """A QR code for *url* in a white square (x, y, size: points), readable on any background."""
+    from reportlab.graphics import renderPDF
+    from reportlab.graphics.barcode.qr import QrCodeWidget
+    from reportlab.graphics.shapes import Drawing
+    c.saveState()
+    c.setFillColor(Color(1, 1, 1))
+    c.roundRect(x, y, size, size, size * 0.06, stroke=0, fill=1)
+    pad = size * 0.08       # with the code's own 1-module border: the quiet zone
+    widget = QrCodeWidget(url, barLevel="M", barBorder=1)
+    x0, y0, x1, y1 = widget.getBounds()
+    inner = size - 2 * pad
+    d = Drawing(inner, inner, transform=[inner / (x1 - x0), 0, 0, inner / (y1 - y0), 0, 0])
+    widget.barFillColor = Color(0, 0, 0)
+    d.add(widget)
+    renderPDF.draw(d, c, x + pad, y + pad)
+    c.restoreState()
+
+
+def _back_bottom(c: Canvas, ctx: Ctx, x, y, w, m) -> float:
+    """The foot of the booklet's back: footer line, source lines and, at the right, the samples
+    QR code. Returns the height used above y + m."""
+    p = ctx.p
+    codes = [(name, url.strip(), label) for name, url, on, label in (
+        ("bio.bandcamp_qr", p.bandcamp_url, p.style.bandcamp_qr, "BANDCAMP"),
+        ("bio.qr", p.samples_url, p.style.samples_qr, "SAMPLES")) if on and url.strip()]
+    q = QR_MM * mm
+    gap = 3 * mm
+    codes_w = len(codes) * q + (len(codes) - 1) * gap
+    tx, tw = x + m, w - 2 * m - ((codes_w + 4 * mm) if codes else 0)   # text keeps clear of the codes
+    used = 0.0
+    footer = _footer_line(p)
+    if footer:
+        fs = fit_size(footer, ctx.reg, 6, tw, 4)
+        with element(c, ctx, "bio.footer", tx + tw / 2, y + m):
+            c.setFillColor(ctx.muted)
+            c.setFont(ctx.reg, fs)
+            c.drawCentredString(tx + tw / 2, y + m, footer)
+        used += 8
+    if p.sources:
+        with element(c, ctx, "bio.sources", tx + tw / 2, y + m + used):
+            used += _sources_block(c, ctx, p.sources, tx, y + m + used, tw)
+    qx, qy = x + w - m - codes_w, y + m - 2
+    for name, url, label in codes:   # left to right, ending at the margin
+        with element(c, ctx, name, qx + q / 2, qy):
+            draw_qr(c, url, qx, qy, q)
+            c.dd_box(qx, qy, q, q)
+            c.setFillColor(ctx.accent)
+            c.setFont(ctx.bold, 5.5)
+            c.drawCentredString(qx + q / 2, qy + q + 2.2, label)
+        qx += q + gap
+    if codes:
+        used = max(used, q + 2.2 + 5.5)
+    return used
 
 
 def panel_booklet_back(c: Canvas, ctx: Ctx, x, y, w, h):
     """Outside back of the booklet (left half of the outside spread)."""
     p = ctx.p
+    bio = p.bio.strip() if p.style.show_bio else ""
     _art_background(c, ctx, p.images.inside or p.images.back, x, y, w, h,
-                    (True, True, False, True), max(p.style.image_dim, 0.4))
+                    (True, True, False, True), max(p.style.image_dim, 0.62 if bio else 0.4))
     m = 9 * mm
-    c.setFillColor(ctx.fg)
+    if bio:
+        _booklet_bio(c, ctx, bio, x, y, w, h, m)
+        return
     s = fit_size(p.artist, ctx.bold, 11, w - 2 * m)
-    c.setFont(ctx.bold, s)
-    c.drawCentredString(x + w / 2, y + h / 2 + 2 * mm, p.artist)
-    c.setFillColor(ctx.accent)
+    with element(c, ctx, "bio.artist", x + w / 2, y + h / 2 + 2 * mm):
+        c.setFillColor(ctx.fg)
+        c.setFont(ctx.bold, s)
+        c.drawCentredString(x + w / 2, y + h / 2 + 2 * mm, p.artist)
     s = fit_size(p.title, ctx.reg, 9, w - 2 * m)
-    c.setFont(ctx.reg, s)
-    c.drawCentredString(x + w / 2, y + h / 2 - 3 * mm, p.title)
-    footer = _footer_line(p)
-    if footer:
-        c.setFillColor(ctx.muted)
-        fs = fit_size(footer, ctx.reg, 6, w - 2 * m, 4)
-        c.setFont(ctx.reg, fs)
-        c.drawCentredString(x + w / 2, y + m, footer)
+    with element(c, ctx, "bio.title", x + w / 2, y + h / 2 - 3 * mm):
+        c.setFillColor(ctx.accent)
+        c.setFont(ctx.reg, s)
+        c.drawCentredString(x + w / 2, y + h / 2 - 3 * mm, p.title)
+    _back_bottom(c, ctx, x, y, w, m)
 
 
-def _spine(c: Canvas, ctx: Ctx, x, y, w, h, angle):
+def _booklet_bio(c: Canvas, ctx: Ctx, bio: str, x, y, w, h, m):
+    """The booklet's back with 'About the artist' text above the footer, sources and QR code."""
+    top = y + h - m
+    with element(c, ctx, "bio.heading", x + m, top - 9):
+        c.setFillColor(ctx.accent)
+        c.setFont(ctx.bold, 9)
+        c.drawString(x + m, top - 9, "ABOUT THE ARTIST")
+    top -= 9 * 1.8
+    bottom = y + m + _back_bottom(c, ctx, x, y, w, m) + 3 * mm
+    paras = [ln.strip() for ln in bio.splitlines() if ln.strip()]
+    lines = [ln for k, para in enumerate(paras) for ln in ([para, ""] if k < len(paras) - 1 else [para])]
+    with element(c, ctx, "bio.text", x + m, top):
+        draw_paragraphs(c, ctx, lines, x + m, top, w - 2 * m, top - bottom,
+                        max_size=8, min_size=4.5, leading=1.35)
+
+
+def _spine(c: Canvas, ctx: Ctx, x, y, w, h, angle, side=""):
     """Spine strip (trim box x, y, w, h); angle 90 reads bottom-to-top, -90 top-to-bottom.
     The background extends into the bleed on the outer side."""
     p = ctx.p
@@ -563,13 +923,21 @@ def _spine(c: Canvas, ctx: Ctx, x, y, w, h, angle):
     text = "  ·  ".join(x for x in parts if x)
     cat_w = stringWidth(p.catalog, ctx.reg, 5.5) + 3 * mm if p.catalog else 0
     s = fit_size(text, ctx.bold, min(8.5, w * 0.55), length - 2 * cat_w, 4)
-    c.setFillColor(ctx.fg)
-    c.setFont(ctx.bold, s)
-    c.drawCentredString(0, -s * 0.35, text)
-    if p.catalog:
-        c.setFillColor(ctx.accent)
-        c.setFont(ctx.reg, 5.5)
-        c.drawRightString(h / 2 - 3 * mm, -2, p.catalog)
+    scope = getattr(c, "_dd_scope", "")
+    if side:
+        c._dd_scope = f"{scope}:{side}"
+    try:
+        with element(c, ctx, "spine.text", 0, 0):
+            c.setFillColor(ctx.fg)
+            c.setFont(ctx.bold, s)
+            c.drawCentredString(0, -s * 0.35, text)
+        if p.catalog:
+            with element(c, ctx, "spine.catalog", h / 2 - 3 * mm, 0):
+                c.setFillColor(ctx.accent)
+                c.setFont(ctx.reg, 5.5)
+                c.drawRightString(h / 2 - 3 * mm, -2, p.catalog)
+    finally:
+        c._dd_scope = scope
     c.restoreState()
 
 
@@ -586,12 +954,14 @@ class Piece:
     folds: tuple = ()             # x positions (mm) of vertical fold lines
     note: str = ""
     side2: bool = False           # back side of a two-sided piece
+    scope: str = ""               # design elements' id prefix (see element())
 
 
 def piece_front_single(ctx):
     def draw(c):
         panel_front(c, ctx, 0, 0, FRONT_W * mm, FRONT_H * mm)
-    return Piece("standard_front", f"Front card: {_album_name(ctx.p)}", FRONT_W, FRONT_H, draw)
+    return Piece("standard_front", f"Front card: {_album_name(ctx.p)}", FRONT_W, FRONT_H, draw,
+                 scope="card_front")
 
 
 def piece_single_back(ctx):
@@ -601,7 +971,8 @@ def piece_single_back(ctx):
         _fill_bg(c, ctx, FRONT_W * mm, FRONT_H * mm)
         panel_back_info(c, ctx, 0, 0, FRONT_W * mm, FRONT_H * mm, image=p.images.inside,
                         tracklist=True, credits=bool(p.credits))
-    return Piece("standard_front", f"Card back: {_album_name(ctx.p)}", FRONT_W, FRONT_H, draw, side2=True)
+    return Piece("standard_front", f"Card back: {_album_name(ctx.p)}", FRONT_W, FRONT_H, draw, side2=True,
+                 scope="card_back")
 
 
 def _album_name(p: Project) -> str:
@@ -615,7 +986,7 @@ def piece_booklet_outside(ctx):
         panel_front(c, ctx, FRONT_W * mm, 0, FRONT_W * mm, FRONT_H * mm,
                     bleed_edges=(False, True, True, True))
     return Piece("standard_front", "Standard case booklet - OUTSIDE (240 × 120 mm, fold in half)",
-                 2 * FRONT_W, FRONT_H, draw, folds=(FRONT_W,),
+                 2 * FRONT_W, FRONT_H, draw, folds=(FRONT_W,), scope="booklet_out",
                  note="Print the INSIDE page on the back: auto duplex = flip on short edge; manual duplex = see Duplex test.")
 
 
@@ -628,7 +999,8 @@ def piece_booklet_inside(ctx):
         panel_credits(c, ctx, FRONT_W * mm, 0, FRONT_W * mm, FRONT_H * mm,
                       image=p.images.inside)
     return Piece("standard_front", "Standard case booklet - INSIDE (print on the back of the OUTSIDE page)",
-                 2 * FRONT_W, FRONT_H, draw, folds=(FRONT_W,), side2=True)
+                 2 * FRONT_W, FRONT_H, draw, folds=(FRONT_W,), side2=True,
+                 scope="booklet_in")
 
 
 def piece_tray(ctx):
@@ -639,12 +1011,12 @@ def piece_tray(ctx):
         panel_back_info(c, ctx, S, 0, W - 2 * S, H, image=p.images.back,
                         credits=not p.style.show_track_credits and bool(p.credits),
                         edges=(False, True, False, True))
-        _spine(c, ctx, 0, 0, S, H, 90)
-        _spine(c, ctx, W - S, 0, S, H, -90)
+        _spine(c, ctx, 0, 0, S, H, 90, "left")
+        _spine(c, ctx, W - S, 0, S, H, -90, "right")
         # no lines at the folds: the score marks them, and crop marks show them otherwise
     return Piece("standard_tray",
                  f"Tray card (151 × 118 mm, fold the 6.5 mm spines): {_album_name(ctx.p)}",
-                 TRAY_W, TRAY_H, draw, folds=(TRAY_SPINE, TRAY_W - TRAY_SPINE))
+                 TRAY_W, TRAY_H, draw, folds=(TRAY_SPINE, TRAY_W - TRAY_SPINE), scope="tray")
 
 
 def piece_slim(ctx):
@@ -656,7 +1028,7 @@ def piece_slim(ctx):
         panel_front(c, ctx, FRONT_W * mm, 0, FRONT_W * mm, FRONT_H * mm,
                     bleed_edges=(False, True, True, True))
     return Piece("slim", f"Slim case insert (240 × 120 mm), back | front, fold in half: {_album_name(ctx.p)}",
-                 SLIM_W, SLIM_H, draw, folds=(FRONT_W,),
+                 SLIM_W, SLIM_H, draw, folds=(FRONT_W,), scope="slim",
                  note="Fold so the front faces out; the back panel shows through the clear tray.")
 
 
@@ -708,7 +1080,11 @@ def _draw_piece_at(c: Canvas, ctx: Ctx, piece: Piece, x, y, crop=True, top=True,
     path = c.beginPath()
     path.rect(-b, -b, w + 2 * b, h + 2 * b)
     c.clipPath(path, stroke=0, fill=0)
-    piece.draw(c)
+    c._dd_scope, c._dd_frame = piece.scope, c._currentMatrix
+    try:
+        piece.draw(c)
+    finally:
+        c._dd_scope, c._dd_frame = "", None
     c.restoreState()
     log = getattr(c, "_dd_log", None)
     if log is not None and not piece.side2:  # remember where it went, for the cutter
@@ -798,10 +1174,99 @@ def layout_inserts(c: Canvas, ctx: Ctx, pieces: list[Piece]):
             if pc.note:
                 _caption(c, (x + 8) * mm, (y - mark) * mm, pc.note)
             y -= gap
+        names = " + ".join(_short_title(pc) for pc in group)
+        c._dd_page_label = names
+        if any(pc.side2 for pc in group):
+            c._dd_page_side, c._dd_page_flip = "back", "short"
+        elif any(pc.scope == "booklet_out" for pc in group):
+            c._dd_page_side, c._dd_page_flip = "front", "short"
         if not any(pc.side2 for pc in group):
-            _cut_page(c, W, H, " + ".join(pc.title.split(" (")[0].split(":")[0] for pc in group))
+            _cut_page(c, W, H, names)
         c.showPage()
         i += len(group)
+
+
+def _short_title(pc: Piece) -> str:
+    t = pc.title.split(" (")[0].split(":")[0]
+    return {"Standard case booklet - OUTSIDE": "Booklet outside",
+            "Standard case booklet - INSIDE": "Booklet inside"}.get(t, t)
+
+
+def layout_sheets(c: Canvas, items: list[tuple["Ctx", Piece, Piece | None]]):
+    """Single front cards, tray cards and slim inserts packed onto as few sheets as fit,
+    in order: as many as fit stacked on a page (portrait if they fit across it, else
+    landscape). Pieces with a back (a card's track list) get a back page after their
+    sheet, each back mirrored behind its front for turning the sheet over left-right."""
+    if not items:
+        return
+    out = items[0][0].p.output
+    pw, ph = PAPER.get(out.paper, PAPER["letter"])
+    cut = getattr(c, "_dd_cut", False)
+    crop = out.crop_marks and not cut
+    bleed = out.bleed_mm
+    margin = 15.0 if cut else bleed + 9          # registration marks / room for crop marks
+    tight = max(2 * bleed, 2.0)                   # bleeds just meeting
+
+    def gap(a: Piece, b: Piece) -> float:
+        # the same width can share the cut lines (and crop marks); otherwise leave room
+        return tight if cut or abs(a.w - b.w) < 0.01 else 2 * margin
+
+    def fits(group, W, H):
+        hs = sum(pc.h for _, pc, _ in group) + sum(gap(a[1], b[1]) for a, b in zip(group, group[1:]))
+        return max(pc.w for _, pc, _ in group) + 2 * margin <= W and hs + 2 * margin <= H - (0 if cut else 6)
+
+    pages, i = [], 0
+    while i < len(items):
+        group = [items[i]]
+        size = (pw, ph) if fits(group, pw, ph) else (ph, pw)
+        while i + len(group) < len(items) and fits(group + [items[i + len(group)]], *size):
+            group.append(items[i + len(group)])
+        pages.append((group, size))
+        i += len(group)
+
+    for group, (W, H) in pages:
+        total = sum(pc.h for _, pc, _ in group) + sum(gap(a[1], b[1]) for a, b in zip(group, group[1:]))
+        y = (H + total) / 2
+        spots = []
+        for k, (cx, pc, back) in enumerate(group):
+            y -= pc.h
+            x = (W - pc.w) / 2
+            if cut:
+                x = _clear_of_marks(x, y, pc, W, H, bleed)
+            spots.append((cx, pc, back, x, y))
+            if k + 1 < len(group):
+                y -= gap(pc, group[k + 1][1])
+        names = " + ".join(_short_title(pc) + (f" ({_album_name(cx.p)})" if len({id(g[0]) for g in group}) > 1
+                                                 else "") for cx, pc, _ in group)
+        c.setPageSize((W * mm, H * mm))
+        for k, (cx, pc, back, x, yy) in enumerate(spots):
+            above = k == 0 or gap(spots[k - 1][1], pc) > tight
+            below = k == len(spots) - 1 or gap(pc, spots[k + 1][1]) > tight
+            _draw_piece_at(c, cx, pc, x * mm, yy * mm, crop, top=above, bottom=below)
+            mark = bleed + (7.5 if crop else 1)
+            if above:
+                _caption(c, (x + 8) * mm, (yy + pc.h + mark - 2.5) * mm, pc.title)
+        backs = [s for s in spots if s[2] is not None]
+        if backs:
+            _caption(c, 20 * mm, 8 * mm, "Next page is the back of this sheet (track lists): print it on the "
+                                         "back (auto duplex = flip on long edge; manual = see the card duplex test).")
+        c._dd_page_label = names
+        if backs:
+            c._dd_page_side, c._dd_page_flip = "front", "long"
+        _cut_page(c, W, H, names)
+        c.showPage()
+        if backs:
+            c.setPageSize((W * mm, H * mm))
+            if out.card_back_rotate_180:
+                _rotate_page(c, W, H)
+            for cx, pc, back, x, yy in backs:
+                bx = W - x - back.w       # behind its front once the sheet is turned over left-right
+                _draw_piece_at(c, cx, back, bx * mm, yy * mm, crop)
+            _caption(c, 20 * mm, (H - 8) * mm, "Card backs: print on the back of the previous sheet.")
+            c._dd_page_side, c._dd_page_flip = "back", "long"
+            c._dd_page_label = "Back of the sheet: " + " + ".join(
+                "Card back" + (f" ({_album_name(cx.p)})" if len(backs) > 1 else "") for cx, *_ in backs)
+            c.showPage()
 
 
 def _clear_of_marks(x, y, pc, W, H, bleed):
@@ -891,17 +1356,45 @@ def _arc_text(c: Canvas, text, font, size, cx, cy, radius, top=True):
         widths = [w * max_ang / total for w in widths]
         total = max_ang
     c.setFont(font, size)
-    ang = math.pi / 2 + total / 2 if top else -math.pi / 2 - total / 2
-    for ch, w in zip(text, widths):
-        half = w / 2 / radius
-        a = ang - half if top else ang + half
-        px, py = cx + radius * math.cos(a), cy + radius * math.sin(a)
+    effect, ecol = c._effect()
+    start = math.pi / 2 + total / 2 if top else -math.pi / 2 - total / 2
+    if effect == "box":   # one band along the arc, under the letters
+        pad = size * BOX_PAD
+        mid = radius + size * 0.24 if top else radius - size * 0.24   # the letters' middle
         c.saveState()
-        c.translate(px, py)
-        c.rotate(math.degrees(a) - 90 if top else math.degrees(a) + 90)
-        c.drawCentredString(0, 0, ch)
+        c.setStrokeColor(ecol)
+        c.setLineWidth(size * 0.98 + pad * 1.2)
+        square = c._box_square()
+        c.setLineCap(0 if square else 1)
+        ext = pad / mid if square else 0.0   # round caps pad the ends themselves
+        a0, a1 = (start - total - ext, start + ext) if top else (start - ext, start + total + ext)
+        arc = c.beginPath()
+        arc.arc(cx - mid, cy - mid, cx + mid, cy + mid, math.degrees(a0), math.degrees(a1 - a0))
+        c.drawPath(arc, stroke=1, fill=0)
         c.restoreState()
-        ang = ang - 2 * half if top else ang + 2 * half
+    passes = ["outline", "fill"] if effect == "outline" else ["fill"]
+    c.no_effect = True
+    try:
+        for pas in passes:   # every outline first, so none covers a neighbouring letter
+            ang = start
+            for ch, w in zip(text, widths):
+                half = w / 2 / radius
+                a = ang - half if top else ang + half
+                px, py = cx + radius * math.cos(a), cy + radius * math.sin(a)
+                c.saveState()
+                c.translate(px, py)
+                c.rotate(math.degrees(a) - 90 if top else math.degrees(a) + 90)
+                if pas == "outline":
+                    c.setStrokeColor(ecol)
+                    c.setLineWidth(size * OUTLINE_W)
+                    c.setLineJoin(1)
+                    c._segments(-stringWidth(ch, font, size) / 2, 0, fonts.runs(ch, font), size, mode=1)
+                else:
+                    c.drawCentredString(0, 0, ch)
+                c.restoreState()
+                ang = ang - 2 * half if top else ang + 2 * half
+    finally:
+        c.no_effect = False
 
 
 def draw_disc_label(c: Canvas, ctx: Ctx, disc: Disc, cx, cy,
@@ -926,50 +1419,65 @@ def draw_disc_label(c: Canvas, ctx: Ctx, disc: Disc, cx, cy,
             dim = max(dim, 0.3)
         c.setFillColor(ctx.veil(dim))
         c.rect(cx - Rb, cy - Rb, 2 * Rb, 2 * Rb, stroke=0, fill=1)
-    # accent ring around the hub
-    c.setStrokeColor(ctx.accent)
-    c.setLineWidth(0.8)
-    c.circle(cx, cy, r_hole + 3 * mm, stroke=1, fill=0)
+    scope, frame = getattr(c, "_dd_scope", ""), getattr(c, "_dd_frame", None)
+    c._dd_scope, c._dd_frame = "disc", c._currentMatrix
+    try:
+        _disc_elements(c, ctx, disc, cx, cy, R, r_hole)
+    finally:
+        c._dd_scope, c._dd_frame = scope, frame
+    c.restoreState()
+
+
+def _disc_elements(c: Canvas, ctx: Ctx, disc: Disc, cx, cy, R, r_hole):
+    p = ctx.p
+    if p.style.disc_hub_ring:   # accent ring around the hub
+        rr = r_hole + 3 * mm
+        with element(c, ctx, "ring", cx, cy) as el:
+            c.setStrokeColor(el.color(ctx.accent))
+            c.setLineWidth(0.8)
+            c.circle(cx, cy, rr, stroke=1, fill=0)
+            c.dd_box(cx - rr, cy - rr, 2 * rr, 2 * rr)
 
     multi = p.multi_disc
-    c.setFillColor(ctx.fg)
     if p.style.disc_text_curved:
-        _arc_text(c, p.title or "", ctx.bold, 13, cx, cy, R - 10 * mm, top=True)
-        c.setFillColor(ctx.accent)
-        _arc_text(c, (p.artist or "").upper(), ctx.reg, 9.5, cx, cy, R - 6 * mm, top=False)
+        with element(c, ctx, "title", cx, cy + R - 10 * mm):
+            c.setFillColor(ctx.fg)
+            _arc_text(c, p.title or "", ctx.bold, 13, cx, cy, R - 10 * mm, top=True)
+        with element(c, ctx, "artist", cx, cy - R + 6 * mm):
+            c.setFillColor(ctx.accent)
+            _arc_text(c, (p.artist or "").upper(), ctx.reg, 9.5, cx, cy, R - 6 * mm, top=False)
     else:
         tw = 2 * math.sqrt(R ** 2 - (r_hole + 16 * mm) ** 2)
         s = fit_size(p.title, ctx.bold, 13, tw * 0.9)
-        c.setFont(ctx.bold, s)
-        c.drawCentredString(cx, cy + r_hole + 11 * mm, p.title)
-        c.setFillColor(ctx.accent)
+        with element(c, ctx, "title", cx, cy + r_hole + 11 * mm):
+            c.setFillColor(ctx.fg)
+            c.setFont(ctx.bold, s)
+            c.drawCentredString(cx, cy + r_hole + 11 * mm, p.title)
         s = fit_size(p.artist, ctx.reg, 9.5, tw * 0.9)
-        c.setFont(ctx.reg, s)
-        c.drawCentredString(cx, cy + r_hole + 5 * mm, p.artist)
+        with element(c, ctx, "artist", cx, cy + r_hole + 5 * mm):
+            c.setFillColor(ctx.accent)
+            c.setFont(ctx.reg, s)
+            c.drawCentredString(cx, cy + r_hole + 5 * mm, p.artist)
 
-    # side text: disc number, year, total time
-    side = []
-    if multi:
-        side.append(f"DISC {disc.number}/{len(p.discs)}")
-    if p.year:
-        side.append(p.year)
-    if disc.total_seconds and p.style.show_durations:
-        side.append(fmt_time(disc.total_seconds))
-    c.setFillColor(ctx.fg)
-    c.setFont(ctx.bold if multi else ctx.reg, 7)
-    for i, t in enumerate(side[:3]):
-        c.drawRightString(cx - r_hole - 5 * mm, cy + 4 - i * 9, t)
+    if multi:   # disc number beside the hub (no year or running time on the label)
+        with element(c, ctx, "number", cx - r_hole - 5 * mm, cy):
+            c.setFillColor(ctx.fg)
+            c.setFont(ctx.bold, 7)
+            c.drawRightString(cx - r_hole - 5 * mm, cy - 2, f"DISC {disc.number}/{len(p.discs)}")
     if disc.title:
-        c.setFont(ctx.ital, 7)
-        c.drawString(cx + r_hole + 5 * mm, cy - 2, ellipsize(disc.title, ctx.ital, 7, R - r_hole - 12 * mm))
+        with element(c, ctx, "subtitle", cx + r_hole + 5 * mm, cy):
+            c.setFillColor(ctx.fg)
+            c.setFont(ctx.ital, 7)
+            c.drawString(cx + r_hole + 5 * mm, cy - 2,
+                         ellipsize(disc.title, ctx.ital, 7, R - r_hole - 12 * mm))
 
     if p.style.disc_show_tracks and disc.tracks:
         top = cy - r_hole - 5 * mm
         h = 20 * mm if p.style.disc_text_curved else 30 * mm
         w = 66 * mm
-        draw_tracklist(c, ctx, [disc], cx - w / 2, top, w, h, max_size=6, min_size=3.5,
-                       with_credits=False, headers=False)
-    c.restoreState()
+        with element(c, ctx, "tracks", cx, top):
+            draw_tracklist(c, ctx, [disc], cx - w / 2, top, w, h, max_size=6, min_size=3.5,
+                           with_credits=False, headers=False)
 
 
 def label_slots(ctxs: list[Ctx]) -> list[list[tuple[Ctx, Disc]]]:
@@ -994,6 +1502,7 @@ def layout_disc_labels(c: Canvas, ctxs, outline=False, copies=None):
                 draw_disc_label(c, cx_, disc, cx, cy)
                 if outline:
                     _label_outline(c, cx, cy)
+            c._dd_page_label = "Disc labels (Avery 8692)"
             c.showPage()
 
 
@@ -1055,6 +1564,9 @@ def layout_disc_prints(c: Canvas, ctxs, outline=False, copies=None):
             draw_disc_label(c, cx_, disc, cx, cy, diameter=outer, hole=inner, bleed=0)
             if outline:
                 _disc_outline(c)
+            multi = len(ctxs) > 1 or len(cx_.p.discs) > 1
+            c._dd_page_label = "Disc" + (f" {disc.number}" if len(cx_.p.discs) > 1 else "") + \
+                (f" ({_album_name(cx_.p)})" if multi else "")
             c.showPage()
 
 
@@ -1149,19 +1661,26 @@ def _tone_corrected(pdf_bytes: bytes, out, strength: float, title: str, ring=Non
     c.save()
 
 
-def render_disc_pdf(projects, out, outlines=False, tone: float | None = None):
+def render_disc_pdf(projects, out, outlines=False, tone: float | None = None,
+                    hits: list | None = None, pages: list | None = None, copies: int | None = None):
     """One 120 x 120 mm page per disc, to print in the disc tray. tone
     (0..1, default: the project's disc_tone) pre-compensates the disc's
     light, flat print; the page is then sent as a 600 dpi image."""
     projs = _batch(projects)
     ctxs = [Ctx(p) for p in projs]
+    for i, cx in enumerate(ctxs):
+        cx.album = i
     title = "  +  ".join(_album_name(p) for p in projs) or "Printable disc"
     tone = projs[0].output.disc_tone if tone is None else tone
     target = io.BytesIO() if tone > 0 else out
     c = Canvas(target, pagesize=(DISC_PAGE * mm, DISC_PAGE * mm))
     c.setTitle(title)
     c.setAuthor("discdesign")
-    layout_disc_prints(c, ctxs, outline=outlines)
+    if hits is not None:
+        c._dd_hits = hits
+    if pages is not None:
+        c._dd_pages = pages
+    layout_disc_prints(c, ctxs, outline=outlines, copies=copies)
     c.save()
     if tone > 0:
         outer, inner, ox, oy = disc_geometry(projs[0].output)
@@ -1279,13 +1798,17 @@ def _batch(projects) -> list[Project]:
 
 
 def render_pdf(projects, out, pieces: list[str] | None = None, outlines=False, log: list | None = None,
-               cut_marks: bool | None = None):
+               cut_marks: bool | None = None, hits: list | None = None, labels: list | None = None,
+               pages: list | None = None):
     """Render the selected pieces for one album, or several printed together
     (single cards and disc labels then share sheets), to *out*. *log*, if
     given, collects where every front-side piece was placed (for cutting).
-    cut_marks overrides the projects' registration-mark setting."""
+    cut_marks overrides the projects' registration-mark setting. *hits* collects the design
+    elements drawn (see render_preview_pdf), *labels* what each page holds."""
     projs = _batch(projects)
     ctxs = [Ctx(p) for p in projs]
+    for i, cx in enumerate(ctxs):
+        cx.album = i
     o = projs[0].output
     keys = pieces if pieces is not None else o.pieces
     pw, ph = PAPER.get(o.paper, PAPER["letter"])
@@ -1293,37 +1816,121 @@ def render_pdf(projects, out, pieces: list[str] | None = None, outlines=False, l
     c.setTitle("  +  ".join(_album_name(p) for p in projs) or "CD inserts")
     c._dd_cut = o.cut_marks if cut_marks is None else cut_marks
     c._dd_log = log
+    if hits is not None:
+        c._dd_hits = hits
+    if labels is not None:
+        c._dd_labels = labels
+    if pages is not None:
+        c._dd_pages = pages
     c.setAuthor("discdesign")
     did = False
-    if "standard_front" in keys and o.standard_front == "single":
-        layout_cards(c, ctxs)
+    single = "standard_front" in keys and o.standard_front == "single"
+    booklets = [pc for cx in ctxs for pc in insert_pieces(cx, ["standard_front"])] \
+        if "standard_front" in keys and not single else []
+    if booklets:      # each side of the booklet on its own page, for two-sided printing
+        layout_inserts(c, ctxs[0], booklets)
         did = True
-    ins = [pc for cx in ctxs for pc in insert_pieces(cx, [k for k in keys if k != "disc_labels"])]
-    if ins:
-        layout_inserts(c, ctxs[0], ins)
+    items = []        # everything else shares sheets where it fits
+    if single:
+        items += [(cx, piece_front_single(cx), piece_single_back(cx) if o.single_back else None)
+                  for cx in ctxs]
+    for k, make in (("standard_tray", piece_tray), ("slim", piece_slim)):
+        if k in keys:
+            items += [(cx, make(cx), None) for cx in ctxs]
+    if items:
+        layout_sheets(c, items)
         did = True
     if "disc_labels" in keys:
         layout_disc_labels(c, ctxs, outline=outlines)
         did = True
     if not did:
         c.drawString(72, 720, "Nothing selected to print.")
+        c._dd_page_label = "Nothing selected"
         c.showPage()
     c.save()
 
 
-def render_preview_pdf(proj: Project, key: str, batch: list[Project] | None = None) -> bytes:
+# ------------------------------------------------------------------ print jobs
+# What prints goes out as three jobs, one per kind of media, each to its own printer:
+# the inserts (photo paper or card stock), Avery 8692 disc labels, and printable discs.
+JOBS = {
+    "inserts": "Inserts",
+    "labels": "Disc labels",
+    "discs": "Printable discs",
+}
+INSERT_PIECES = ("standard_front", "standard_tray", "slim")
+
+
+def job_pieces(proj: Project, job: str) -> list[str]:
+    """The pieces a job prints (inserts: the ones switched on)."""
+    if job == "inserts":
+        return [k for k in proj.output.pieces if k in INSERT_PIECES]
+    return ["disc_labels"] if job == "labels" else []
+
+
+def render_job(projects, job: str, out, hits: list | None = None, pages: list | None = None,
+               preview: bool = False):
+    """One print job as a PDF. *pages* collects each page's {"label", "side", "flip"}
+    (side front/back and the edge to turn over for two-sided printing); *preview* draws
+    the disc tray around printable discs and leaves out their tone correction."""
+    projs = _batch(projects)
+    if job == "discs":
+        render_disc_pdf(projs, out, outlines=preview, tone=0 if preview else None, hits=hits, pages=pages,
+                        copies=1 if preview else None)
+        return
+    keys = job_pieces(projs[0], job) if job == "inserts" else ["disc_labels"]
+    if job == "labels" and preview:
+        keys = ["disc_labels"]
+    render_pdf(projs, out, pieces=keys, hits=hits, pages=pages)
+
+
+def render_job_preview(projects, job: str, page: int, hits: list | None = None,
+                       pages: list | None = None) -> bytes:
+    """A job for the preview: *hits* keeps the elements of its page *page* (1-based),
+    *pages* gets every page's description."""
+    buf = io.BytesIO()
+    all_hits: list = []
+    render_job(projects, job, buf, hits=all_hits, pages=pages, preview=True)
+    if hits is not None:
+        hits[:] = [h for h in all_hits if h["page"] == page]
+    return buf.getvalue()
+
+
+def render_preview_pdf(proj: Project, key: str, batch: list[Project] | None = None,
+                       hits: list | None = None, album: int = 0) -> bytes:
     """One piece on a page just big enough for it, or a whole sheet for the
-    sheet previews (for on-screen preview). batch = all loaded albums in order."""
+    sheet previews (for on-screen preview). batch = all loaded albums in order, *album*
+    the index of *proj* among them. *hits*, if given, collects every design element drawn
+    on the first page: {"id", "box": (x0, y0, x1, y1) in points, "album", "hidden"}."""
     batch = _batch(batch) if batch else [proj]
     buf = io.BytesIO()
-    if key == "disc_print":
+
+    def canvas():
         c = Canvas(buf)
-        layout_disc_prints(c, [Ctx(proj)], outline=True, copies=1)    # this album's first disc
+        if hits is not None:
+            c._dd_hits = hits
+        return c
+
+    def ctx_of(p, i):
+        cx = Ctx(p)
+        cx.album = i
+        return cx
+    try:
+        return _render_preview(proj, key, batch, buf, canvas, ctx_of, album)
+    finally:
+        if hits is not None:
+            hits[:] = [h for h in hits if h["page"] == 1]
+
+
+def _render_preview(proj, key, batch, buf, canvas, ctx_of, album):
+    if key == "disc_print":
+        c = canvas()
+        layout_disc_prints(c, [ctx_of(proj, album)], outline=True, copies=1)    # this album's first disc
         c.save()
         return buf.getvalue()
     if key in ("disc_labels", "card_sheet", "card_back_sheet"):
-        c = Canvas(buf)
-        ctxs = [Ctx(p) for p in batch]
+        c = canvas()
+        ctxs = [ctx_of(p, i) for i, p in enumerate(batch)]
         # the preview shows page 1: the first label sheet / card sheet
         if key == "disc_labels":
             layout_disc_labels(c, ctxs, outline=True, copies=1)
@@ -1331,7 +1938,7 @@ def render_preview_pdf(proj: Project, key: str, batch: list[Project] | None = No
             layout_cards(c, ctxs, which=("front",) if key == "card_sheet" else ("back",))
         c.save()
         return buf.getvalue()
-    ctx = Ctx(proj)
+    ctx = ctx_of(proj, album)
     if key == "booklet_outside":
         pieces = [piece_booklet_outside(ctx)]
     elif key == "booklet_inside":
@@ -1342,7 +1949,7 @@ def render_preview_pdf(proj: Project, key: str, batch: list[Project] | None = No
         pieces = [piece_single_back(ctx)]
     else:
         pieces = insert_pieces(ctx, [key])
-    c = Canvas(buf)
+    c = canvas()
     pad = 6 * mm
     for pc in pieces:
         c.setPageSize((pc.w * mm + 2 * pad, pc.h * mm + 2 * pad))

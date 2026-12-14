@@ -37,10 +37,115 @@ Point it at an album folder and it fills everything in:
   one shared by most becomes "Written by X, except where noted" with the exceptions per track.
   Text from `credits*.txt` is added; `notes*.txt`, `liner*.txt`, `info.txt` become liner notes.
 - Album title/artist/year fall back to the folder name (`Artist - Album (Year)`).
+- MusicBrainz ids written by Picard and other taggers are kept, so an online lookup
+  finds exactly the right release and recordings.
 - Warnings: disc longer than 74/80 minutes, more than 99 tracks, all-lossy sources.
 
 Track titles in any script print correctly: DejaVu/Liberation/Noto are used when installed, with
 automatic fallback to a CJK font (Droid Sans Fallback, MS Gothic …) for characters they lack.
+
+## Printing: three jobs, three printers
+
+What prints needs three kinds of media, so it goes out as three print jobs, each to its own
+printer (Print page; the choice is kept for this computer, not in the project):
+
+- **Inserts**: the standard case front (booklet or single card, Style page), tray card and
+  slim insert, on photo paper or card stock.
+- **Disc labels**: Avery 8692 sheets.
+- **Printable discs**: the disc tray (120 × 120 mm, media "Disc", high quality).
+
+Each job's **Print** button sends it straight to its printer through CUPS (no dialog; "Ask
+each time" opens the print dialog instead). The header's **Print** button prints the
+inserts; its menu has the other jobs and **Export … PDF** for each job.
+
+With a printer that prints both sides (e.g. Canon TS702a) and *Print Both Sides
+Automatically* on, booklets go as a two-sided job turned over on the short edge, card
+sheets with track-list backs on the long edge, and one-sided sheets as a separate
+one-sided job, so nothing lands on the back of something else. Other printers get *Two-Sided
+by Hand* (print side 1, reload, print side 2) with its test sheets.
+
+On the **Print** page the preview lists every sheet of every job as it prints (marks
+included); on the **Cut** page it shows the insert sheets with the cut (magenta) and fold
+(blue) lines; click a sheet in the Cut list to show it. Front cards, tray cards and slim
+inserts share a sheet when they fit: with registration marks a front card and a tray card fit
+on one US Letter or A4 sheet. Registration marks are on by default for new albums; projects
+saved before keep their setting.
+
+## Moving and formatting any part of the design
+
+Click any text or part of the design in the preview (a title, the track list, the
+biography, the QR code, the spine text, the disc's title or accent ring ...) to select it:
+a panel beside the preview shows its options:
+
+- **Show**: hidden elements are left out of the print; the preview marks where they
+  were with a red dashed box, so they can still be clicked and shown again.
+- **Size**, **Font**, **Own Colour**, **Outline** (none, outline or box), its colour and
+  **Box Corners** (rounded or square): each overrides the album's setting (Style → Text)
+  for this element only.
+- **Position**: drag the element, use the arrow keys (0.5 mm; Shift: 5 mm), or type the
+  distance in mm. **Reset This Element** puts it back.
+
+Scroll over the preview to zoom in (up to 8×, around the mouse; the preview re-renders
+sharper as you go). Drag empty space, or drag with the middle button, to pan; Ctrl+0, a
+double-click on empty space or the zoom button above the preview shows the whole piece
+again.
+
+Each element is separate per piece: the booklet's track list and the tray card's are
+changed independently. Changes are saved with the project.
+
+**Designs** (Style page): *Save Design As…* stores the whole look (colours, font, the
+Style settings and every element change) under a name; *Apply* uses a saved design on
+the open album; *New Albums Start With* picks one for every album you open from a folder;
+*Reset* clears the element changes, and *Reset Design to Default* everything. Designs
+are kept in `$XDG_CONFIG_HOME/discdesign/designs/` (Flatpak:
+`~/.var/app/io.github.MooseOnTehLoose.discdesign/config/discdesign/designs/`).
+
+## Online lookup: credits, samples and an artist biography
+
+*Look Up Online* (Album page) or `discdesign lookup` adds what the files don't say:
+
+- **Credits** from [MusicBrainz](https://musicbrainz.org): writers and lyricists of each
+  song, producers, engineers, mixing and mastering, and who played what. A credit role the
+  tags (or you) already give is left alone, so running it twice changes nothing.
+- **Samples** from MusicBrainz: *Samples “Juicy Fruit” by Mtume (1983)*, printed under the
+  track with its credits, and editable per track.
+- **About the artist**: a biography from the sources switched on in *Preferences* (main menu,
+  Ctrl+,), tried in this order: **Wikipedia** (free), **Last.fm** (API key; new keys need Last.fm
+  Pro, so it is off by default), **Discogs** (free personal access token, from Discogs → Settings
+  → Developers) and **Libre.fm** (free, no key; short texts). The first one found is used; when it
+  is only a line or two, the next sources' text is added. The artist is always matched through
+  their MusicBrainz entry (its Wikipedia, Wikidata, Last.fm and Discogs links, or the MusicBrainz
+  id Wikidata and Libre.fm record), never by name alone, so a namesake's text is never used. It
+  prints on the booklet's outside back with a source line (Wikipedia and Last.fm text is
+  CC BY-SA, which requires it): keep it if you share the booklet. Keys and tokens are entered in
+  Preferences, each with a *Check* button, and kept in `~/.config/discdesign/settings.json`
+  (inside the Flatpak, `~/.var/app/io.github.MooseOnTehLoose.discdesign/config/discdesign/`),
+  readable only by you.
+- **WhoSampled**, the most complete sample database, has no public API and blocks scripts,
+  so *Find Samples on WhoSampled* (Album page) opens the album's page there in your browser
+  together with a paste window: on the page press Ctrl+A, Ctrl+C, then Ctrl+V (or *Paste*) in
+  the window. It reads the HTML the browser puts on the clipboard, so the page's links come too:
+  each track is matched by its title or its WhoSampled address (ignoring case and punctuation),
+  each sample keeps its WhoSampled page (so pasting again never adds it twice), and a page for a
+  different artist is flagged. "Was sampled in" lists are ignored. *Add Samples* fills the
+  tracks' Samples fields and sets *Samples Page* (Album page) to the album's WhoSampled page,
+  which prints as a **QR code** on the booklet's outside back (Style → Samples QR Code; clear
+  the address for none). A second QR code, **Bandcamp**, goes beside it when Album →
+  *Bandcamp Page* has an address (Style → Bandcamp QR Code); *Look Up Online* fills that in
+  from MusicBrainz: the album's Bandcamp page, else the artist's. Plain text without links works too, minus the links and the QR code. The search button on each track searches WhoSampled for that track;
+  type what it lists into the track's Samples field. Without the GUI:
+  `discdesign samples album.json copied-page.txt`; to keep the links, save the clipboard's HTML
+  (`wl-paste -t text/html > page.html`, or `xclip -o -selection clipboard -t text/html` on X11). For independent beat tapes it is often the only source: for
+  Flamingosis's *Mood Provider* it lists 14 samples where MusicBrainz and Genius have none.
+
+The album is matched as a whole release first (by the tagged MusicBrainz id, else by
+title, artist and track list); tracks that don't match, such as those on a mixtape, are
+looked up one by one by title, artist and length. Coverage is best for well-known
+releases. Community data has gaps and the odd mistake, so read it over before printing.
+Answers are cached for 30 days in `~/.cache/discdesign/lookup`. MusicBrainz is asked at
+most once a second, so a sample-heavy album can take a minute or two. Set
+`DISCDESIGN_MUSICBRAINZ=https://beta.musicbrainz.org/ws/2/` to use another server, and
+`discdesign lookup --bio-sources discogs,librefm` to choose biography sources for one run.
 
 ## Running
 
@@ -49,6 +154,7 @@ automatic fallback to a CJK font (Droid Sans Fallback, MS Gothic …) for charac
 ./discdesign.sh gui ~/Music/Some\ Album        # GUI, analyze this folder
 ./discdesign.sh analyze ~/Music/Album -o album.json   # scan + save an editable project
 ./discdesign.sh render album.json -o album.pdf        # or render a folder directly
+./discdesign.sh lookup album.json                     # add credits, samples, bio (updates the file)
 ./discdesign.sh render ~/Music/Album -o out.pdf --pieces disc_labels --label-offset 0.5 -1
 ./discdesign.sh render ~/Music/A ~/Music/B -o two.pdf --single-back   # two albums, shared sheets
 ./discdesign.sh calibrate -o avery-test.pdf    # Avery 8692 alignment sheet
@@ -235,7 +341,7 @@ printed inserts out on their trim lines and creases the fold lines (booklet spin
 spines, slim-insert fold). No Silhouette Studio is needed. Disc labels are skipped because
 Avery 8692 sheets are already die-cut.
 
-1. On the **Cut** page, turn on **Registration Marks**. Then export and print the PDF. The
+1. **Registration Marks** are on by default (Print or Cut page). Export and print the PDF. The
    pages to cut get Silhouette type-1 marks (5 mm square at the top-left, 10 mm × 0.5 mm L marks,
    10 mm from the edges) and have no crop marks.
 2. Press **Find** to connect to the cutter, then run a **Test Cut** on a scrap of your card stock.
