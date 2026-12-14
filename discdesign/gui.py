@@ -1165,12 +1165,21 @@ class Window(Adw.ApplicationWindow):
         pieces = Adw.ExpanderRow(title="Pieces")
         g.add(pieces)
         self._pieces_row = pieces
+        piece_rows = {}
+
+        def setter(v, k):
+            keep = set(out().pieces) - {k} | ({k} if v else set())
+            if v:   # a case gets either the standard insert pieces or the slim insert, never both
+                keep -= {"standard_front", "standard_tray"} if k == "slim" else {"slim"}
+            out().pieces = [p for p in PIECES if p in keep]
+            for other, row in piece_rows.items():
+                if other != k and row.get_active() != (other in keep):
+                    row.set_active(other in keep)
+            self._update_pieces_summary()
         for key in INSERT_PIECES:
-            def setter(v, k=key):
-                keep = set(out().pieces) - {k} | ({k} if v else set())
-                out().pieces = [p for p in PIECES if p in keep]
-                self._update_pieces_summary()
-            self._switch(_Rows(pieces), PIECES[key], lambda k=key: k in out().pieces, setter)
+            piece_rows[key] = self._switch(_Rows(pieces), PIECES[key], lambda k=key: k in out().pieces,
+                                           lambda v, k=key: setter(v, k),
+                                           "Instead of the standard case pieces" if key == "slim" else "")
         self._loaders.append(self._update_pieces_summary)
         self._combo(g, "Paper", PAPERS, lambda: out().paper, lambda v: setattr(out(), "paper", v))
         self.marks_row = self._combo(

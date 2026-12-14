@@ -60,7 +60,8 @@ What prints needs three kinds of media, so it goes out as three print jobs, each
 printer (Print page; the choice is kept for this computer, not in the project):
 
 - **Inserts**: the standard case front (booklet or single card, Style page), tray card and
-  slim insert, on photo paper or card stock.
+  slim insert, on photo paper or card stock. The slim insert is off by default, and turning
+  it on turns off the standard case pieces (and back): a case takes one or the other.
 - **Disc labels**: Avery 8692 sheets.
 - **Printable discs**: the disc tray (120 × 120 mm, media "Disc", high quality).
 
@@ -175,7 +176,7 @@ most once a second, so a sample-heavy album can take a minute or two. Set
 ./discdesign.sh disc-align album.json --scan --save   # measure that test on a flatbed, store the offsets
 ```
 
-`render` options: `--pieces standard_front standard_tray slim disc_labels`, `--paper letter|a4`,
+`render` options: `--pieces standard_front standard_tray disc_labels` (or `slim`), `--paper letter|a4`,
 `--single-front`, `--single-back` (track list on the card's back), `--no-crop-marks`,
 `--rotate-inside`, `--rotate-card-backs`, `--label-offset X Y`, `--outlines`. With two sources,
 the first album's saved print settings apply to both.

@@ -132,7 +132,7 @@ class Output:
     single_back: bool = False           # single card: track list printed on its back
     tray_back: bool = False             # tray card: art printed on its inside (seen through a clear tray)
     pieces: list[str] = field(default_factory=lambda: [
-        "standard_front", "standard_tray", "slim", "disc_labels"])
+        "standard_front", "standard_tray", "disc_labels"])   # slim: its own case, chosen instead
     crop_marks: bool = True
     # Manual duplex (e.g. Canon PIXMA G620, which has no auto-duplexer): if the
     # booklet's second side comes out upside down after reloading, set this.
@@ -230,6 +230,9 @@ class Project:
         p.images = build(Images, d.get("images"))
         p.style = Style.from_dict(d.get("style"))
         p.output = build(Output, d.get("output"))
+        pcs = p.output.pieces
+        if "slim" in pcs and ("standard_front" in pcs or "standard_tray" in pcs):
+            p.output.pieces = [k for k in pcs if k != "slim"]   # older projects: one case or the other
         discs = []
         for dd in d.get("discs") or []:
             disc = build(Disc, {k: v for k, v in dd.items() if k != "tracks"})
