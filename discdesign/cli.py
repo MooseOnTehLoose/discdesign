@@ -163,7 +163,8 @@ def main(argv=None):
                     help="nudge the cuts right/down (negative: left/up) after registration")
     ct.add_argument("--search-shift", nargs=2, type=float, metavar=("X_MM", "Y_MM"),
                     help="move where the registration search starts (negative: toward the corner)")
-    ct.add_argument("--material", help="blade preset: glossy-photo-es (the only one so far)")
+    ct.add_argument("--material", help="blade preset: plain-paper-es, photo-light-es, glossy-photo-es "
+                    "(tested), satin-photo-es, matte-photo-es, cardstock-es")
     ct.add_argument("--mat", choices=["sticky", "es"], help="cutting mat: sticky (adhesive) or es (electrostatic)")
     ct.add_argument("--crease", choices=["emboss", "score", "perforate", "off"],
                     help="fold lines: embossing tool (holder 2), light blade score, perforate, or off")

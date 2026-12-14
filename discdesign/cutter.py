@@ -42,12 +42,21 @@ REG_SEARCH_Y = 5.0
 # With the right code the Cameo allows for where each mat holds the paper, so no
 # corrections are needed (sent as code 1, the ES mat put the marks ~20 mm right and
 # the cuts 30 mm off).
-# Blade presets, only settings tested on a Cameo 5:
+# Blade presets, all on the ES mat (the adhesive mat tears photo paper):
 #   key -> (label, mat, force, speed, AutoBlade depth, passes, fold mode or None to leave as is, fold force)
+# Only those in TESTED_MATERIALS are proven on a Cameo 5; the rest are starting points
+# (Silhouette Studio's legacy card stock row is force 20 / speed 4 / depth 3; thinner paper
+# gets less force, and a lighter score so the fold line doesn't cut through).
 MATERIALS = {
+    "plain-paper-es": ("Plain paper (20–24 lb)", "es", 12, 5, 3, 1, "score", 8),
+    "photo-light-es": ("Light photo paper (30 lb, booklets)", "es", 18, 5, 5, 1, "score", 10),
     # 0.22 mm glossy, new AutoBlade: clean at speed 5 with the corner lead-in; folds scored depth 1 force 15
-    "glossy-photo-es": ("Glossy photo paper, ES mat", "es", 25, 5, 8, 1, "score", 15),
+    "glossy-photo-es": ("Glossy photo paper (heavy)", "es", 25, 5, 8, 1, "score", 15),
+    "satin-photo-es": ("Satin / lustre photo paper", "es", 25, 5, 8, 1, "score", 15),
+    "matte-photo-es": ("Matte photo paper (heavy)", "es", 25, 5, 8, 1, "score", 15),
+    "cardstock-es": ("Cardstock (65–110 lb)", "es", 22, 4, 5, 1, "score", 15),
 }
+TESTED_MATERIALS = {"glossy-photo-es"}
 
 MATS = {
     "sticky": (1, (0.0, 0.0), (0.0, 0.0)),

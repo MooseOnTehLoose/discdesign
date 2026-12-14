@@ -1418,17 +1418,19 @@ class Window(Adw.ApplicationWindow):
 
         g = Adw.PreferencesGroup(
             title="Blade (Tool 1)",
-            description="Glossy photo paper on the ES mat is tested at force 25, speed 5, AutoBlade depth 8. "
-                        "For other paper, do a test cut on a scrap first: the triangle should lift out "
-                        "cleanly and the mat stay unscored.")
+            description="Choosing a material fills in the settings below. Only heavy glossy photo paper "
+                        "is tested so far; for any other, do a test cut on a scrap first: the triangle "
+                        "should lift out cleanly and the mat stay unscored.")
         page.add(g)
-        from .cutter import MATERIALS
+        from .cutter import MATERIALS, TESTED_MATERIALS
         rows = {}
 
         def apply_material():
             m = MATERIALS.get(out().cut_material)
             if not m:
                 return
+            if out().cut_material not in TESTED_MATERIALS:
+                self.toast("Untested starting point: do a test cut on a scrap first", timeout=6)
             _, mat, force, speed, depth, passes, fold, fold_force = m
             rows["mat"].set_selected([k for k, _ in CUT_MATS].index(mat))
             for key, v in (("force", force), ("speed", speed), ("depth", depth), ("passes", passes)):
@@ -1436,9 +1438,10 @@ class Window(Adw.ApplicationWindow):
             if fold and "fold" in rows:
                 rows["fold"].set_selected([k for k, _ in CREASE_MODES].index(fold))
                 rows["fold_force"].set_value(fold_force)
-        self._combo(g, "Material", [("custom", "Custom")] + [(k, v[0]) for k, v in MATERIALS.items()],
-                    lambda: out().cut_material, lambda v: setattr(out(), "cut_material", v),
-                    "Fills in the settings below", after=apply_material)
+        mrow = self._combo(g, "Material", [("custom", "Custom")] + [(k, v[0]) for k, v in MATERIALS.items()],
+                           lambda: out().cut_material, lambda v: setattr(out(), "cut_material", v),
+                           after=apply_material)
+        mrow.set_use_subtitle(True)     # the full name as the subtitle: beside the title it gets cut off
         rows["mat"] = self._combo(g, "Cutting Mat", CUT_MATS, lambda: out().cut_mat,
                                   lambda v: setattr(out(), "cut_mat", v))
         rows["force"] = self._spin(g, "Force", 1, 33, 1, 0, lambda: out().cut_force,

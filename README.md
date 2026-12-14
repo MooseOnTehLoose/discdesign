@@ -397,6 +397,11 @@ Command line equivalents:
 ```
 
 Give `cut` the same sources and options you exported with, so its page numbers match the PDF.
+
+Material presets (`--material`, or Material on the Cut page): `plain-paper-es`, `photo-light-es`
+(light 30 lb photo paper for folding booklets), `glossy-photo-es`, `satin-photo-es`,
+`matte-photo-es`, `cardstock-es`. All are for the electrostatic mat. Only `glossy-photo-es` is
+tested on a Cameo 5; the others are starting points, so do a test cut on a scrap first.
 Protocol notes and test results are in [docs/cameo5-findings.md](docs/cameo5-findings.md).
 Bluetooth uses the `bleak` package (the Flatpak includes it and has BlueZ access). Keep the Cameo
 in range, and close Silhouette Studio or Silhouette Go on other devices: a connected Cameo
