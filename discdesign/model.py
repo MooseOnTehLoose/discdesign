@@ -19,6 +19,10 @@ class Track:
     credits: str = ""         # e.g. "Written by A. Person"
     source: str = ""          # audio file the track came from (relative to the album folder)
     start: float = 0.0        # seconds into that file where the track starts (cue sheets)
+    samples: list[str] = field(default_factory=list)  # e.g. '"Juicy Fruit" by Mtume (1983)'
+    sample_urls: dict[str, str] = field(default_factory=dict)  # sample text -> its WhoSampled page
+    whosampled_url: str = ""  # this track's WhoSampled page
+    mbid: str = ""            # MusicBrainz recording id (from tags or an online lookup)
 
 
 @dataclass
@@ -38,6 +42,41 @@ class Images:
     back: str = ""            # tray card / slim-case back background
     inside: str = ""          # booklet inside background
     disc: str = ""            # disc label art (falls back to front)
+    tray_inside: str = ""     # inside of the tray card, seen through a clear tray (falls back to inside, front)
+
+
+@dataclass
+class ElementStyle:
+    """One design element's changes from the album style (see render.element)."""
+    dx: float = 0.0          # moved right, mm (in the piece's own frame)
+    dy: float = 0.0          # moved up, mm
+    scale: float = 1.0       # size, x the layout's own size
+    font: str = ""           # "" = the album font; else a family (Sans | Serif | Mono ...)
+    color: str = ""          # "" = the colour the design gives it
+    effect: str = ""         # "" = the album's text outline; none | outline | box
+    effect_color: str = ""   # "" = the album's outline colour
+    box_shape: str = ""      # "" = the album's box corners; rounded | square
+    hidden: bool = False
+
+    @classmethod
+    def from_dict(cls, d) -> "ElementStyle":
+        if not isinstance(d, dict):
+            return cls()
+        names = {f.name: type(f.default) for f in fields(cls)}
+        out = {}
+        for k, v in d.items():
+            if k in names:
+                if names[k] is float and isinstance(v, (int, float)) and not isinstance(v, bool):
+                    out[k] = float(v)
+                elif isinstance(v, names[k]):
+                    out[k] = v
+        return cls(**out)
+
+    def to_dict(self) -> dict:
+        """Only what differs from the defaults (so a design file stays readable)."""
+        default = ElementStyle()
+        return {f.name: getattr(self, f.name) for f in fields(self)
+                if getattr(self, f.name) != getattr(default, f.name)}
 
 
 @dataclass
@@ -51,6 +90,38 @@ class Style:
     show_durations: bool = True
     disc_text_curved: bool = True       # arc the title around the disc label
     disc_show_tracks: bool = False      # print a short track list on the disc
+    disc_hub_ring: bool = True          # accent-coloured ring around the disc's hub
+    text_effect: str = "none"           # none | outline | box: makes text readable on busy art
+    effect_color: str = "#000000"       # colour of that outline or box
+    box_shape: str = "rounded"          # the box's corners: rounded | square
+    # per-element changes, by element id (e.g. "tray/back.tracklist"): ElementStyle dicts
+    elements: dict[str, dict] = field(default_factory=dict)
+
+    def element(self, eid: str) -> ElementStyle:
+        return ElementStyle.from_dict(self.elements.get(eid))
+
+    def set_element(self, eid: str, es: ElementStyle) -> None:
+        d = es.to_dict()
+        if d:
+            self.elements[eid] = d
+        else:
+            self.elements.pop(eid, None)
+
+    @classmethod
+    def from_dict(cls, d) -> "Style":
+        if not isinstance(d, dict):
+            return cls()
+        names = {f.name for f in fields(cls)}
+        st = cls(**{k: v for k, v in d.items() if k in names and k != "elements"})
+        els = d.get("elements")
+        if isinstance(els, dict):
+            st.elements = {k: ElementStyle.from_dict(v).to_dict() for k, v in els.items()
+                           if isinstance(k, str)}
+            st.elements = {k: v for k, v in st.elements.items() if v}
+        return st
+    show_bio: bool = True               # artist biography on the booklet's outside back
+    samples_qr: bool = True             # QR code to samples_url on the booklet's outside back
+    bandcamp_qr: bool = True            # QR code to bandcamp_url, beside it
     image_dim: float = 0.35             # 0..1 darkening behind text on images
 
 
@@ -59,8 +130,9 @@ class Output:
     paper: str = "letter"               # letter | a4
     standard_front: str = "booklet"     # booklet (4-panel, folded) | single (one card)
     single_back: bool = False           # single card: track list printed on its back
+    tray_back: bool = False             # tray card: art printed on its inside (seen through a clear tray)
     pieces: list[str] = field(default_factory=lambda: [
-        "standard_front", "standard_tray", "slim", "disc_labels"])
+        "standard_front", "standard_tray", "disc_labels"])   # slim: its own case, chosen instead
     crop_marks: bool = True
     # Manual duplex (e.g. Canon PIXMA G620, which has no auto-duplexer): if the
     # booklet's second side comes out upside down after reloading, set this.
@@ -74,8 +146,15 @@ class Output:
     label_offset_x_mm: float = 0.0
     label_offset_y_mm: float = 0.0
     label_copies: int = 1               # sheets of disc labels to print
+    # ---- printing straight onto printable discs (Canon disc tray, e.g. TS702a)
+    disc_outer_mm: float = 118.0        # printable diameter
+    disc_inner_mm: float = 41.0         # hub left unprinted (hub-printable discs: ~22)
+    disc_offset_x_mm: float = 0.0       # tray alignment, + moves the print right
+    disc_offset_y_mm: float = 0.0       # + moves the print down (toward the disc's bottom)
+    disc_copies: int = 1                # times to print each disc
+    disc_tone: float = 1.0              # 0..1: darken/add contrast against the disc's light print
     # ---- Silhouette Cameo print & cut
-    cut_marks: bool = False             # print registration marks (and no crop marks)
+    cut_marks: bool = True              # print registration marks (and no crop marks)
     cutter: str = ""                    # Bluetooth name or address of the Cameo
     # defaults are the tested glossy photo paper preset (cutter.MATERIALS)
     cut_force: int = 25                 # 1-33
@@ -109,6 +188,12 @@ class Project:
     catalog: str = ""
     notes: str = ""                     # free text, printed in the booklet
     credits: list[str] = field(default_factory=list)   # album-wide credit lines
+    bio: str = ""                       # about the artist, printed on the booklet's back
+    sources: list[str] = field(default_factory=list)   # attribution for looked-up text
+    mbid: str = ""                      # MusicBrainz release id
+    artist_mbid: str = ""               # MusicBrainz artist id (album artist)
+    samples_url: str = ""               # the album's samples page (WhoSampled), printed as a QR code
+    bandcamp_url: str = ""              # the album's (or artist's) Bandcamp page, also a QR code
     discs: list[Disc] = field(default_factory=lambda: [Disc()])
     images: Images = field(default_factory=Images)
     style: Style = field(default_factory=Style)
@@ -143,8 +228,11 @@ class Project:
         p = build(cls, {k: v for k, v in d.items()
                         if k not in ("discs", "images", "style", "output")})
         p.images = build(Images, d.get("images"))
-        p.style = build(Style, d.get("style"))
+        p.style = Style.from_dict(d.get("style"))
         p.output = build(Output, d.get("output"))
+        pcs = p.output.pieces
+        if "slim" in pcs and ("standard_front" in pcs or "standard_tray" in pcs):
+            p.output.pieces = [k for k in pcs if k != "slim"]   # older projects: one case or the other
         discs = []
         for dd in d.get("discs") or []:
             disc = build(Disc, {k: v for k, v in dd.items() if k != "tracks"})

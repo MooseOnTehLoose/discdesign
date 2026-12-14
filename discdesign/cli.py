@@ -2,21 +2,93 @@
 
   discdesign gui [FOLDER|PROJECT.json]        open the editor
   discdesign analyze FOLDER [-o project.json]  scan a folder and save a project
+  discdesign samples PROJECT.json [COPIED_PAGE.txt]   samples from a copied WhoSampled album page
+  discdesign lookup PROJECT.json|FOLDER [-o project.json]   credits, samples, bio from MusicBrainz/Wikipedia
   discdesign render PROJECT.json|FOLDER [SECOND_ALBUM] -o out.pdf [--pieces ...]
   discdesign calibrate [-o avery8692-test.pdf] [--x MM --y MM]
   discdesign cut SOURCE... --list | --page N [--dry-run FILE]   Silhouette Cameo print & cut
   discdesign cutter                              find the Cameo over Bluetooth
-  discdesign duplex-test [--cards] [-o duplex-test.pdf]   manual two-sided printing check
+  discdesign duplex-test [--cards] [-o duplex-test.pdf | --print [PRINTER]]   manual two-sided printing check
+  discdesign disc SOURCE... [-o disc.pdf] [--print [PRINTER]] [--test]   print straight onto discs
+  discdesign disc-align [PROJECT.json] --scan [DEVICE] | --image FILE [--save]   offsets from a scan
 """
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import time
 from pathlib import Path
 
 from .model import Project, fmt_time
-from .render import PIECES, calibration_page, duplex_test, render_pdf
+from .render import (DISC_INNER_RANGE, DISC_OUTER_RANGE, PIECES, calibration_page, disc_test_page,
+                     duplex_test, render_disc_pdf, render_pdf)
+
+# CUPS options for a printable disc in the disc tray (Canon driverless/IPP
+# Everywhere queues: PageSize 120x120mm, InputSlot Disc, MediaType Disc).
+# High quality: on a TS702a, Normal printed discs far too light and flat
+# (scanned: shadows 114/255 vs 82 at High, saturation 0.19 vs 0.25).
+DISC_LP_OPTIONS = ["PageSize=120x120mm", "InputSlot=Disc", "MediaType=Disc", "cupsPrintQuality=High"]
+
+
+def _lp(pdf: str, title: str, printer: str, options: list[str]) -> int:
+    """Send *pdf* to CUPS at actual size. printer '' = the default printer."""
+    import shutil
+    import subprocess
+    if not shutil.which("lp"):
+        print("lp (CUPS) not found; print the PDF from another program", file=sys.stderr)
+        return 1
+    cmd = ["lp", "-t", title, "-o", "print-scaling=none", "-o", "fit-to-page=false"]
+    if printer:
+        cmd += ["-d", printer]
+    for opt in options:
+        cmd += ["-o", opt]
+    res = subprocess.run(cmd + [pdf], capture_output=True, text=True)
+    if res.returncode:
+        print(res.stderr.strip() or "printing failed", file=sys.stderr)
+        return 1
+    print(res.stdout.strip() or "Sent to the printer.")
+    return 0
+
+
+def _print_sheets(pdf: bytes, pages: list[dict], title: str, printer: str, options: list[str]) -> int:
+    """Send a job straight to CUPS. On a printer that can't print both sides, stop before
+    the back of each sheet and wait for it to be turned over (the back waits in the queue)."""
+    from . import ipp, printing
+    try:
+        printer = printer or ipp.default_printer()
+        if not printer:
+            print("no default printer: give one after --print", file=sys.stderr)
+            return 1
+        pr = next((x for x in ipp.printers() if x.name == printer), None)
+        if pr is None:
+            print(f"no printer called {printer!r} (see lpstat -p)", file=sys.stderr)
+            return 1
+        opts = dict(o.split("=", 1) for o in options if "=" in o)
+        sent = printing.send(printer, pdf, pages, title, pr.duplex, opts)
+    except ipp.IPPError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    print(f"Sent to {pr.label}: job{'s' if len(sent.ids) > 1 else ''} {', '.join(map(str, sent.ids))}")
+    for i, h in enumerate(sent.held):
+        print(f"\n{printing.turn_instructions(h.flip)}\nNext: {h.label or 'the back'}.")
+        try:
+            answer = input("Press Enter to print it, or type c to cancel the rest: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = "c"
+        if answer.startswith("c"):
+            printing.cancel(sent, i)
+            print("Cancelled the rest.")
+            return 1
+        try:
+            printing.release(h)
+        except ipp.IPPError as e:
+            printing.cancel(sent, i + 1)
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+    if sent.held:
+        print("Printing the last side.")
+    return 0
 
 
 def _load(src: str) -> tuple[Project, list[str]]:
@@ -38,7 +110,9 @@ def _summary(proj: Project, warnings: list[str]):
             print(f"    {t.number:>2}. {t.title}{extra}  {fmt_time(t.duration)}")
             if t.credits:
                 print(f"        {t.credits}")
-    for k in ("front", "back", "inside", "disc"):
+            if t.samples:
+                print(f"        Samples {'; '.join(t.samples)}")
+    for k in ("front", "back", "inside", "disc", "tray_inside"):
         v = getattr(proj.images, k)
         if v:
             print(f"  {k} image: {v}")
@@ -62,6 +136,24 @@ def main(argv=None):
     a.add_argument("folder")
     a.add_argument("-o", "--output", help="project .json to write (default: print summary only)")
 
+    lk = sub.add_parser("lookup", help="add credits, samples and an artist biography from "
+                                         "MusicBrainz and Wikipedia")
+    lk.add_argument("source", help="project .json (updated in place unless -o) or album folder")
+    lk.add_argument("-o", "--output", help="project .json to write")
+    lk.add_argument("--no-bio", action="store_true", help="don't look for a biography")
+    lk.add_argument("--replace-bio", action="store_true",
+                    help="replace a biography the project already has")
+    lk.add_argument("--bio-sources", metavar="SRC,SRC",
+                    help="biography sources to try, in order, from wikipedia, lastfm, discogs, librefm "
+                         "(default: those switched on in the GUI's Preferences; lastfm and discogs "
+                         "need the key/token set there)")
+
+    sp = sub.add_parser("samples", help="add samples from text copied off a WhoSampled album page")
+    sp.add_argument("project", help="project .json (updated in place)")
+    sp.add_argument("file", nargs="?", default="-",
+                    help="the copied page, as text or HTML (e.g. wl-paste -t text/html > page.html, which "
+                         "keeps the links); default: read it from standard input")
+
     r = sub.add_parser("render", help="render a project (or folder) to PDF")
     r.add_argument("source", nargs="+",
                    help="project .json or album folder; give two to print two albums together "
@@ -79,6 +171,8 @@ def main(argv=None):
                    help="120 mm front card instead of a folded booklet")
     r.add_argument("--single-back", action="store_true",
                    help="with --single-front: print the track list on the card's back (2-sided)")
+    r.add_argument("--tray-back", action="store_true",
+                   help="print art on the inside of the tray card, seen through a clear tray (2-sided)")
     r.add_argument("--rotate-card-backs", action="store_true",
                    help="turn the card-back page 180° (for manual duplex reloading)")
     r.add_argument("--no-crop-marks", action="store_true")
@@ -109,7 +203,8 @@ def main(argv=None):
                     help="nudge the cuts right/down (negative: left/up) after registration")
     ct.add_argument("--search-shift", nargs=2, type=float, metavar=("X_MM", "Y_MM"),
                     help="move where the registration search starts (negative: toward the corner)")
-    ct.add_argument("--material", help="blade preset: glossy-photo-es (the only one so far)")
+    ct.add_argument("--material", help="blade preset: plain-paper-es, photo-light-es, glossy-photo-es "
+                    "(tested), satin-photo-es, matte-photo-es, cardstock-es")
     ct.add_argument("--mat", choices=["sticky", "es"], help="cutting mat: sticky (adhesive) or es (electrostatic)")
     ct.add_argument("--crease", choices=["emboss", "score", "perforate", "off"],
                     help="fold lines: embossing tool (holder 2), light blade score, perforate, or off")
@@ -131,6 +226,42 @@ def main(argv=None):
     b.add_argument("--list", action="store_true", help="show the tracks, the drive and the disc, and stop")
     b.add_argument("--toc", metavar="FILE", help="also save the cdrdao TOC to FILE")
 
+    dp = sub.add_parser("disc", help="print straight onto printable discs (Canon disc tray, e.g. TS702a)")
+    dp.add_argument("source", nargs="*", help="project .json or album folder (several: every disc in turn); "
+                                              "not needed with --test")
+    dp.add_argument("-o", "--output", help="PDF file to write (one 120 mm page per disc)")
+    dp.add_argument("--print", dest="print_to", nargs="?", const="", metavar="PRINTER",
+                    help="send to a printer's disc tray (default printer if none given)")
+    dp.add_argument("--lp-option", action="append", default=[], metavar="NAME=VALUE",
+                    help="extra CUPS option, e.g. cupsPrintQuality=Normal to print faster (repeatable)")
+    dp.add_argument("--outer", type=float, metavar="MM",
+                    help=f"printable diameter ({DISC_OUTER_RANGE[0]:g}-{DISC_OUTER_RANGE[1]:g}, default 118)")
+    dp.add_argument("--inner", type=float, metavar="MM",
+                    help=f"unprinted hub diameter ({DISC_INNER_RANGE[0]:g}-{DISC_INNER_RANGE[1]:g}, default 41; "
+                         "hub-printable discs ~22)")
+    dp.add_argument("--offset", nargs=2, type=float, metavar=("X_MM", "Y_MM"),
+                    help="tray alignment: move the print right/down (negative: left/up)")
+    dp.add_argument("--copies", type=int, help="print each disc this many times")
+    dp.add_argument("--tone", type=float, metavar="PCT",
+                    help="tone correction for the disc's light, flat print, 0-100 (default 100; 0 = send the "
+                         "design unchanged, as vectors)")
+    dp.add_argument("--test", action="store_true", help="an alignment test page instead of the album art")
+
+    da = sub.add_parser("disc-align", help="measure the disc-tray offsets from a scan of the printed "
+                                           "alignment test (discdesign disc --test)")
+    da.add_argument("project", nargs="?", help="project .json the test was printed with: its diameters and "
+                                               "offsets are used, and --save stores the new offsets in it")
+    da.add_argument("--scan", nargs="?", const="", metavar="DEVICE",
+                    help="scan the disc now with SANE (default: the first flatbed found)")
+    da.add_argument("--image", help="measure this scan instead (300 dpi or more; 600 is best)")
+    da.add_argument("--dpi", type=float, help="the image's resolution, if the file doesn't record it")
+    da.add_argument("--offset", nargs=2, type=float, metavar=("X_MM", "Y_MM"),
+                    help="offsets the test was printed with (default: the project's, or 0 0)")
+    da.add_argument("--outer", type=float, metavar="MM", help="printable diameter the test was printed with")
+    da.add_argument("--inner", type=float, metavar="MM", help="hub diameter the test was printed with")
+    da.add_argument("--save", action="store_true", help="write the corrected offsets into the project")
+    da.add_argument("--keep-scan", metavar="FILE", help="also save the scan (PNG)")
+
     cc = sub.add_parser("cutter", help="find the Cameo over Bluetooth and show its version and status")
     cc.add_argument("--device")
     cc.add_argument("--send", action="append", metavar="CMD",
@@ -146,6 +277,9 @@ def main(argv=None):
     dt.add_argument("--cards", action="store_true",
                     help="test the portrait single-card sheet instead of the landscape booklet")
     dt.add_argument("--paper", choices=["letter", "a4"], default="letter")
+    dt.add_argument("--print", dest="print_to", nargs="?", const="", metavar="PRINTER",
+                    help="print it (default printer if none given); a one-sided printer stops "
+                         "for the sheet to be turned over")
 
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and not argv[0].startswith("-") and argv[0] not in sub.choices:
@@ -165,6 +299,66 @@ def main(argv=None):
             print(f"Saved project to {args.output}")
         return 0
 
+    if args.cmd == "lookup":
+        from . import lookup
+        proj, warns = _load(args.source)
+        out = args.output or (args.source if args.source.endswith(".json") else None)
+        if not out:
+            print("give -o PROJECT.json to save what is found", file=sys.stderr)
+            return 2
+
+        def progress(_f, msg):
+            if msg:
+                print(f"  {msg}", file=sys.stderr)
+        try:
+            from .settings import AppSettings
+            prefs = AppSettings.load()
+            sources = ([x.strip() for x in args.bio_sources.split(",") if x.strip()]
+                       if args.bio_sources else prefs.bio_sources())
+            found = lookup.lookup(proj, bio=not args.no_bio, progress=progress, bio_sources=sources,
+                                  keys={"lastfm": prefs.lastfm_api_key, "discogs": prefs.discogs_token})
+        except lookup.OnlineError as e:
+            print(f"lookup failed: {e}", file=sys.stderr)
+            return 1
+        added = lookup.apply(proj, found, replace_bio=args.replace_bio)
+        for n in found.notes:
+            print(n)
+        print("Added " + ", ".join(added) + "." if added else "Nothing new found.")
+        _summary(proj, warns)
+        if proj.bio:
+            print("  About the artist:\n    " + proj.bio.replace("\n", "\n    "))
+        for src in proj.sources:
+            print(f"  Source: {src}")
+        proj.save(out)
+        print(f"Saved project to {out}")
+        return 0
+
+    if args.cmd == "samples":
+        from . import lookup
+        if not args.project.endswith(".json"):
+            print("give a saved project .json (the samples are stored in it)", file=sys.stderr)
+            return 2
+        proj = Project.load(args.project)
+        text = sys.stdin.read() if args.file == "-" else Path(args.file).read_text(encoding="utf-8")
+        is_html = bool(re.search(r"<(?:a|div|li|section|html|meta)\b", text[:5000], re.I))
+        page = lookup.parse_whosampled(html=text) if is_html else lookup.parse_whosampled(text)
+        m = lookup.match_samples(proj, page)
+        tracks = proj.all_tracks
+        if m.other_artist:
+            print(f"  ! this page is for {m.other_artist}, not {proj.artist}")
+        for i in sorted(m.found):
+            print(f"  {tracks[i].number:>2}. {tracks[i].title}: {'; '.join(x for x, _ in m.found[i])}")
+        for t in m.unmatched:
+            print(f"  ! not on this album: {t}")
+        n = lookup.add_samples(proj, m, page)
+        if page.album_url:
+            print(f"  samples page (QR code): {proj.samples_url}")
+        if n:
+            lookup._add_source(proj, "Samples: WhoSampled")
+        proj.save(args.project)   # links may be new even when the samples aren't
+        print(f"Added {n} sample{'s' if n != 1 else ''} to {args.project}.")
+        return 0
+
     if args.cmd == "render":
         projs = []
         for src in args.source:
@@ -179,6 +373,8 @@ def main(argv=None):
             o.standard_front = "single"
         if args.single_back:
             o.single_back = True
+        if args.tray_back:
+            o.tray_back = True
         if args.no_crop_marks:
             o.crop_marks = False
         if args.rotate_inside:
@@ -192,31 +388,118 @@ def main(argv=None):
         if not args.output and args.print_to is None:
             print("give -o FILE.pdf, --print, or both", file=sys.stderr)
             return 2
+        import io
+        buf, pages = io.BytesIO(), []
+        render_pdf(projs, buf, pieces=args.pieces, outlines=args.outlines, pages=pages)
+        if args.output:
+            Path(args.output).write_bytes(buf.getvalue())
+            print(f"Wrote {args.output}")
+        if args.print_to is not None:
+            media = "iso_a4_210x297mm" if o.paper == "a4" else "na_letter_8.5x11in"
+            return _print_sheets(buf.getvalue(), pages, " + ".join(p.title or "CD insert" for p in projs),
+                                 args.print_to, [f"media={media}"] + args.lp_option)
+        return 0
+
+    if args.cmd == "disc":
+        from .model import Output
+        if not args.source and not args.test:
+            print("give an album folder or project, or --test", file=sys.stderr)
+            return 2
+        projs = []
+        for src in args.source:
+            proj, warns = _load(src)
+            for w in warns:
+                print(f"! {Path(src).name}: {w}", file=sys.stderr)
+            projs.append(proj)
+        o = projs[0].output if projs else Output()    # shared by every album in the batch
+        if args.outer is not None:
+            o.disc_outer_mm = args.outer
+        if args.inner is not None:
+            o.disc_inner_mm = args.inner
+        if args.offset:
+            o.disc_offset_x_mm, o.disc_offset_y_mm = args.offset
+        if args.copies:
+            o.disc_copies = args.copies
+        if args.tone is not None:
+            o.disc_tone = min(max(args.tone, 0.0), 100.0) / 100
+        if not args.output and args.print_to is None:
+            print("give -o FILE.pdf, --print, or both", file=sys.stderr)
+            return 2
         import tempfile
-        out = args.output or tempfile.mkstemp(prefix="discdesign-", suffix=".pdf")[1]
-        render_pdf(projs, out, pieces=args.pieces, outlines=args.outlines)
+        out = args.output or tempfile.mkstemp(prefix="discdesign-disc-", suffix=".pdf")[1]
+        if args.test:
+            disc_test_page(out, o)
+        else:
+            render_disc_pdf(projs, out)
         if args.output:
             print(f"Wrote {args.output}")
         if args.print_to is not None:
-            import shutil
-            import subprocess
-            if not shutil.which("lp"):
-                print("lp (CUPS) not found; print the PDF from another program", file=sys.stderr)
-                return 1
-            cmd = ["lp", "-t", " + ".join(p.title or "CD insert" for p in projs),
-                   "-o", f"media={'A4' if o.paper == 'a4' else 'Letter'}",
-                   "-o", "print-scaling=none", "-o", "fit-to-page=false"]
-            if args.print_to:
-                cmd += ["-d", args.print_to]
-            for opt in args.lp_option:
-                cmd += ["-o", opt]
-            res = subprocess.run(cmd + [out], capture_output=True, text=True)
+            title = "Disc alignment test" if args.test else " + ".join(p.title or "Disc" for p in projs)
+            rc = _lp(out, title, args.print_to, DISC_LP_OPTIONS + args.lp_option)
             if not args.output:
                 Path(out).unlink(missing_ok=True)
-            if res.returncode:
-                print(res.stderr.strip() or "printing failed", file=sys.stderr)
-                return 1
-            print(res.stdout.strip() or "Sent to the printer.")
+            if rc == 0:
+                n = 1 if args.test else sum(len(p.discs) or 1 for p in projs) * max(1, o.disc_copies)
+                print(f"Wait for the printer to ask for the disc ({n} in all), then load each "
+                      "printable disc in the tray.")
+            return rc
+        return 0
+
+    if args.cmd == "disc-align":
+        from . import discalign
+        from .model import Output
+        from .render import disc_geometry
+        if (args.scan is None) == (args.image is None):
+            print("give --scan [DEVICE] or --image FILE", file=sys.stderr)
+            return 2
+        proj = None
+        if args.project:
+            if not args.project.endswith(".json"):
+                print("the project must be a saved .json (it holds the offsets)", file=sys.stderr)
+                return 2
+            proj = Project.load(args.project)
+        o = proj.output if proj else Output()
+        if args.outer is not None:
+            o.disc_outer_mm = args.outer
+        if args.inner is not None:
+            o.disc_inner_mm = args.inner
+        if args.offset:
+            o.disc_offset_x_mm, o.disc_offset_y_mm = args.offset
+        outer, inner, x0, y0 = disc_geometry(o)
+        try:
+            if args.image:
+                from PIL import Image
+                img = Image.open(args.image)
+                img.load()
+                dpi = args.dpi
+            else:
+                dev = args.scan
+                if not dev:
+                    devs = discalign.scanners()
+                    if not devs:
+                        print("No scanner found (needs SANE's scanimage, and sane-airscan for network "
+                              "scanners). Scan the disc yourself and use --image.", file=sys.stderr)
+                        return 1
+                    dev, desc = devs[0]
+                    print(f"Scanner: {desc}")
+                img, dpi = discalign.scan_disc(dev, progress=print)
+                if args.keep_scan:
+                    img.save(args.keep_scan, dpi=(dpi, dpi))
+                    print(f"Saved the scan to {args.keep_scan}")
+            res = discalign.measure(img, dpi, outer=outer, inner=inner)
+        except discalign.AlignError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        nx, ny = res.offsets(x0, y0)
+        print(res.summary())
+        print(f"Printed with offsets X {x0:+.2f} Y {y0:+.2f}; corrected: X {nx:+.2f} Y {ny:+.2f}")
+        print(f"  (discdesign disc ... --offset {nx:.2f} {ny:.2f})")
+        if args.save and proj:
+            o.disc_offset_x_mm, o.disc_offset_y_mm = nx, ny
+            proj.save(args.project)
+            print(f"Saved them in {args.project}")
+        elif args.save:
+            print("--save needs a project .json", file=sys.stderr)
         return 0
 
     if args.cmd == "cutter":
@@ -374,6 +657,13 @@ def main(argv=None):
         return 0
 
     if args.cmd == "duplex-test":
+        if args.print_to is not None:
+            import io
+            buf, pages = io.BytesIO(), []
+            duplex_test(buf, args.paper, cards=args.cards, pages=pages)
+            media = "iso_a4_210x297mm" if args.paper == "a4" else "na_letter_8.5x11in"
+            return _print_sheets(buf.getvalue(), pages, "Duplex test" + (" - cards" if args.cards else ""),
+                                 args.print_to, [f"media={media}"])
         duplex_test(args.output, args.paper, cards=args.cards)
         print(f"Wrote {args.output}")
         return 0
