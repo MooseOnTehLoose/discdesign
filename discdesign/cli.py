@@ -8,7 +8,7 @@
   discdesign calibrate [-o avery8692-test.pdf] [--x MM --y MM]
   discdesign cut SOURCE... --list | --page N [--dry-run FILE]   Silhouette Cameo print & cut
   discdesign cutter                              find the Cameo over Bluetooth
-  discdesign duplex-test [--cards] [-o duplex-test.pdf]   manual two-sided printing check
+  discdesign duplex-test [--cards] [-o duplex-test.pdf | --print [PRINTER]]   manual two-sided printing check
   discdesign disc SOURCE... [-o disc.pdf] [--print [PRINTER]] [--test]   print straight onto discs
   discdesign disc-align [PROJECT.json] --scan [DEVICE] | --image FILE [--save]   offsets from a scan
 """
@@ -48,6 +48,46 @@ def _lp(pdf: str, title: str, printer: str, options: list[str]) -> int:
         print(res.stderr.strip() or "printing failed", file=sys.stderr)
         return 1
     print(res.stdout.strip() or "Sent to the printer.")
+    return 0
+
+
+def _print_sheets(pdf: bytes, pages: list[dict], title: str, printer: str, options: list[str]) -> int:
+    """Send a job straight to CUPS. On a printer that can't print both sides, stop before
+    the back of each sheet and wait for it to be turned over (the back waits in the queue)."""
+    from . import ipp, printing
+    try:
+        printer = printer or ipp.default_printer()
+        if not printer:
+            print("no default printer: give one after --print", file=sys.stderr)
+            return 1
+        pr = next((x for x in ipp.printers() if x.name == printer), None)
+        if pr is None:
+            print(f"no printer called {printer!r} (see lpstat -p)", file=sys.stderr)
+            return 1
+        opts = dict(o.split("=", 1) for o in options if "=" in o)
+        sent = printing.send(printer, pdf, pages, title, pr.duplex, opts)
+    except ipp.IPPError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    print(f"Sent to {pr.label}: job{'s' if len(sent.ids) > 1 else ''} {', '.join(map(str, sent.ids))}")
+    for i, h in enumerate(sent.held):
+        print(f"\n{printing.turn_instructions(h.flip)}\nNext: {h.label or 'the back'}.")
+        try:
+            answer = input("Press Enter to print it, or type c to cancel the rest: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = "c"
+        if answer.startswith("c"):
+            printing.cancel(sent, i)
+            print("Cancelled the rest.")
+            return 1
+        try:
+            printing.release(h)
+        except ipp.IPPError as e:
+            printing.cancel(sent, i + 1)
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+    if sent.held:
+        print("Printing the last side.")
     return 0
 
 
@@ -237,6 +277,9 @@ def main(argv=None):
     dt.add_argument("--cards", action="store_true",
                     help="test the portrait single-card sheet instead of the landscape booklet")
     dt.add_argument("--paper", choices=["letter", "a4"], default="letter")
+    dt.add_argument("--print", dest="print_to", nargs="?", const="", metavar="PRINTER",
+                    help="print it (default printer if none given); a one-sided printer stops "
+                         "for the sheet to be turned over")
 
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and not argv[0].startswith("-") and argv[0] not in sub.choices:
@@ -345,17 +388,16 @@ def main(argv=None):
         if not args.output and args.print_to is None:
             print("give -o FILE.pdf, --print, or both", file=sys.stderr)
             return 2
-        import tempfile
-        out = args.output or tempfile.mkstemp(prefix="discdesign-", suffix=".pdf")[1]
-        render_pdf(projs, out, pieces=args.pieces, outlines=args.outlines)
+        import io
+        buf, pages = io.BytesIO(), []
+        render_pdf(projs, buf, pieces=args.pieces, outlines=args.outlines, pages=pages)
         if args.output:
+            Path(args.output).write_bytes(buf.getvalue())
             print(f"Wrote {args.output}")
         if args.print_to is not None:
-            rc = _lp(out, " + ".join(p.title or "CD insert" for p in projs), args.print_to,
-                     [f"media={'A4' if o.paper == 'a4' else 'Letter'}"] + args.lp_option)
-            if not args.output:
-                Path(out).unlink(missing_ok=True)
-            return rc
+            media = "iso_a4_210x297mm" if o.paper == "a4" else "na_letter_8.5x11in"
+            return _print_sheets(buf.getvalue(), pages, " + ".join(p.title or "CD insert" for p in projs),
+                                 args.print_to, [f"media={media}"] + args.lp_option)
         return 0
 
     if args.cmd == "disc":
@@ -615,6 +657,13 @@ def main(argv=None):
         return 0
 
     if args.cmd == "duplex-test":
+        if args.print_to is not None:
+            import io
+            buf, pages = io.BytesIO(), []
+            duplex_test(buf, args.paper, cards=args.cards, pages=pages)
+            media = "iso_a4_210x297mm" if args.paper == "a4" else "na_letter_8.5x11in"
+            return _print_sheets(buf.getvalue(), pages, "Duplex test" + (" - cards" if args.cards else ""),
+                                 args.print_to, [f"media={media}"])
         duplex_test(args.output, args.paper, cards=args.cards)
         print(f"Wrote {args.output}")
         return 0

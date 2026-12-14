@@ -1198,12 +1198,12 @@ class Window(Adw.ApplicationWindow):
         self._switch(m, "Rotate Booklet Inside 180°", lambda: out().inside_rotate_180,
                      lambda v: setattr(out(), "inside_rotate_180", v),
                      "If the booklet test's side 2 came out upside down")
-        manual.add_row(Adw.ButtonRow(title="Save Booklet Duplex Test…", start_icon_name="document-save-symbolic",
+        manual.add_row(Adw.ButtonRow(title="Booklet Duplex Test…", start_icon_name="printer-symbolic",
                                      action_name="win.duplex-test"))
         self._switch(m, "Rotate Card Backs 180°", lambda: out().card_back_rotate_180,
                      lambda v: setattr(out(), "card_back_rotate_180", v),
                      "If the card test's side 2 came out upside down")
-        manual.add_row(Adw.ButtonRow(title="Save Card Duplex Test…", start_icon_name="document-save-symbolic",
+        manual.add_row(Adw.ButtonRow(title="Card Duplex Test…", start_icon_name="printer-symbolic",
                                      action_name="win.duplex-test-cards"))
         more = Adw.ExpanderRow(title="Bleed", subtitle="Artwork past the cut line")
         g.add(more)
@@ -3151,22 +3151,55 @@ class Window(Adw.ApplicationWindow):
             try:
                 pages, buf = [], io.BytesIO()
                 produce(buf, pages)
-                ids = printing.send(printer, buf.getvalue(), pages, title, auto, options)
-                res, err = ids, None
+                sent = printing.send(printer, buf.getvalue(), pages, title, auto, options)
+                res, err = sent, None
             except Exception as e:
                 res, err = None, e
             GLib.idle_add(done, res, err)
 
-        def done(ids, err):
+        def done(sent, err):
             self.print_btn.set_sensitive(True)
             if err is not None:
                 self.toast(f"Printing failed: {err}", timeout=8)
+            elif sent.held:
+                self._turn_sheet(sent, 0)
             else:
                 pr = self._printer(printer)
-                jobs = f"{len(ids)} jobs" if len(ids) > 1 else "the job"
+                jobs = f"{len(sent.ids)} jobs" if len(sent.ids) > 1 else "the job"
                 self.toast(f"Sent {jobs} to {pr.label if pr else printer}." + note, timeout=8)
             return False
         threading.Thread(target=work, daemon=True).start()
+
+    def _turn_sheet(self, sent, i):
+        """Two-sided by hand: the back of sheet *i* waits in the print queue until the
+        printed sheet is back in the tray."""
+        from . import printing
+        h, n = sent.held[i], len(sent.held)
+        dlg = Adw.AlertDialog(
+            heading="Turn the Sheet Over" + (f" ({i + 1} of {n})" if n > 1 else ""),
+            body=printing.turn_instructions(h.flip) + f"\n\nNext: {h.label or 'the back'}.")
+        dlg.add_response("cancel", "Cancel the Rest")
+        dlg.add_response("print", "Print the Back")
+        dlg.set_response_appearance("print", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("print")
+        dlg.set_close_response("cancel")
+
+        def chosen(d, res):
+            if d.choose_finish(res) != "print":
+                printing.cancel(sent, i)
+                self.toast("Cancelled the rest of the job.")
+                return
+            try:
+                printing.release(h)
+            except Exception as e:
+                printing.cancel(sent, i + 1)
+                self.toast(f"Printing failed: {e}", timeout=8)
+                return
+            if i + 1 < n:
+                self._turn_sheet(sent, i + 1)
+            else:
+                self.toast("Printing the last side.")
+        dlg.choose(self, None, chosen)
 
     def export_pdf(self, both: bool | None = None):
         """Export the current album, or both albums together (the default when
@@ -3508,7 +3541,16 @@ class Window(Adw.ApplicationWindow):
         threading.Thread(target=find, daemon=True).start()
 
     def export_duplex_test(self, cards=False):
+        """Print the duplex test to the inserts printer, stopping for the sheet to be turned
+        over (even on a two-sided printer: it tests turning by hand); with no printer set, save it."""
         paper = self.proj.output.paper
+        printer = AppSettings.load().printer_inserts
+        if printer:
+            media = "iso_a4_210x297mm" if paper == "a4" else "na_letter_8.5x11in"
+            self._send_to_printer(printer, "Duplex test" + (" - cards" if cards else ""),
+                                  lambda buf, pages: duplex_test(buf, paper, cards=cards, pages=pages),
+                                  False, {"media": media})
+            return
         self._save_pdf("Save Card Duplex Test" if cards else "Save Booklet Duplex Test",
                        "duplex-test-cards.pdf" if cards else "duplex-test-booklet.pdf",
                        lambda p: duplex_test(p, paper, cards=cards),

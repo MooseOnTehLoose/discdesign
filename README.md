@@ -284,16 +284,17 @@ print at actual size. Pick the paper type (e.g. glossy photo paper) in the dialo
 options. For the two-sided booklet and cards, print the pages one at a time with the dialog's
 page range.
 
-From the command line, `render --print [PRINTER]` does the same through `lp`, with or without
-`-o` to keep the PDF as well:
+From the command line, `render --print [PRINTER]` sends the pages straight to CUPS, with or
+without `-o` to keep the PDF as well. On a printer that can't print both sides, it stops before
+the back of each sheet, as described under the G620 below:
 
 ```bash
 discdesign render ~/Music/Album --print Canon_G620 --lp-option MediaType=Com.canon.mtglossy
 ```
 
 The Flatpak prints through the desktop's print portal: the system print dialog comes from the
-desktop, and the app hands it the finished PDF. `render --print` needs `lp`, so use it outside
-the Flatpak.
+desktop, and the app hands it the finished PDF. `render --print` talks to CUPS directly, so it
+works in the Flatpak too.
 
 ## Burning an audio CD
 
@@ -326,13 +327,20 @@ discdesign burn ~/Music/Album --speed 16      # burn; --gap 2 for pauses, --disc
 
 - Print at **100% / Actual size**. Turn off "fit to page" and borderless printing. Borderless
   enlarges the page and will throw the disc labels off.
-- **Booklet (2-sided):** the G620 has no automatic duplexer, so print it manually:
-  1. Print `duplex-test` on plain paper. Print page 1, put the sheet back in, print page 2.
+- **Two-sided sheets wait for you:** the G620 can't print both sides, so when a job goes to it
+  from the Print page (or `render --print`), the back of each sheet is sent *held*: it waits in
+  the print queue while the front prints. Disc Design then asks you to turn the sheet over and
+  put it back in the tray, and **Print the Back** releases it. **Cancel the Rest** deletes the
+  held jobs. Anything after the first back waits too, so nothing prints while the sheet is out.
+  Held jobs also show in the system's printer settings, where they can be released or cancelled.
+- **Booklet (2-sided):**
+  1. Print the duplex test on plain paper: **Booklet Duplex Test…** on the Print page (or
+     `duplex-test --print Canon_G620`). It prints side 1, waits while you put the sheet back,
+     then prints side 2.
   2. Hold it to the light. The frames should line up, and SIDE 2 should be upright when you turn
      the sheet like a book page. If it is upside down, tick **Rotate booklet inside 180°**
      (`--rotate-inside`). Make a note of how you reloaded the paper.
-  3. For real prints, print only the OUTSIDE page, reload the same way, then print only the
-     INSIDE page.
+  3. For real prints, reload the same way when Disc Design asks.
 - **Single cards with the track list on the back:** the card sheet is portrait and turns over
   left-right, unlike the landscape booklet, so it has its own test (`duplex-test --cards`) and
   its own setting, **Rotate card backs 180°** (`--rotate-card-backs`). Print the front-card page,

@@ -3,7 +3,9 @@ chosen one, without a print dialog (the Flatpak has no CUPS tools; it talks to t
 host's CUPS socket, --socket=cups).
 
 Only what Disc Design needs: CUPS-Get-Printers, Validate-Job and Print-Job, with job
-options given as IPP attributes (e.g. sides) or PPD options (e.g. InputSlot=Disc).
+options given as IPP attributes (e.g. sides) or PPD options (e.g. InputSlot=Disc); and
+holding a job in the queue (job-hold-until=indefinite) until Release-Job, for turning a
+sheet over by hand on a printer that can't print both sides.
 """
 from __future__ import annotations
 
@@ -14,7 +16,10 @@ import struct
 from dataclasses import dataclass, field
 
 # operations
-PRINT_JOB, VALIDATE_JOB, GET_PRINTER_ATTRIBUTES, CUPS_GET_PRINTERS = 0x0002, 0x0004, 0x000B, 0x4002
+PRINT_JOB, VALIDATE_JOB, CANCEL_JOB, GET_JOB_ATTRIBUTES = 0x0002, 0x0004, 0x0008, 0x0009
+GET_PRINTER_ATTRIBUTES, RELEASE_JOB, CUPS_GET_DEFAULT, CUPS_GET_PRINTERS = 0x000B, 0x000D, 0x4001, 0x4002
+# job-state
+JOB_PENDING, JOB_HELD, JOB_PROCESSING, JOB_STOPPED, JOB_CANCELED, JOB_ABORTED, JOB_COMPLETED = range(3, 10)
 # delimiter tags
 OP_GROUP, JOB_GROUP, END, PRINTER_GROUP = 0x01, 0x02, 0x03, 0x04
 # value tags
@@ -23,7 +28,7 @@ TEXT, NAME, KEYWORD, URI, CHARSET, LANGUAGE, MIME = 0x41, 0x42, 0x44, 0x45, 0x47
 
 # IPP attributes (job-template) that are sent as keywords; other options are PPD options
 _KEYWORD_OPTS = {"sides", "media", "print-scaling", "print-color-mode", "print-quality",
-                 "orientation-requested", "output-bin", "media-source", "media-type"}
+                 "orientation-requested", "output-bin", "media-source", "media-type", "job-hold-until"}
 
 
 class IPPError(Exception):
@@ -230,3 +235,34 @@ def print_pdf(printer: str, pdf: bytes, title: str, options: dict) -> int:
     status, groups = _job(PRINT_JOB, printer, title, opts, pdf)
     _check(status, groups, f"{printer} didn't take the job")
     return next((g["job-id"][0] for _, g in groups if "job-id" in g), 0)
+
+
+def default_printer(timeout: float = 5.0) -> str:
+    """The name of CUPS's default printer, or "" if there is none."""
+    status, groups = _send("/", _request(CUPS_GET_DEFAULT, [(KEYWORD, "requested-attributes", ["printer-name"])]),
+                           timeout)
+    return next((g["printer-name"][0] for tag, g in groups if tag == PRINTER_GROUP and "printer-name" in g), "")
+
+
+def _job_op(op: int, job_id: int, what: str, attrs: list | None = None) -> list:
+    op_attrs = [(URI, "job-uri", f"ipp://localhost/jobs/{job_id}"),
+                (NAME, "requesting-user-name", _user())] + (attrs or [])
+    status, groups = _send("/jobs", _request(op, op_attrs))
+    _check(status, groups, what)
+    return groups
+
+
+def release_job(job_id: int) -> None:
+    """Let a job sent held (job-hold-until=indefinite) print."""
+    _job_op(RELEASE_JOB, job_id, f"Couldn't release job {job_id}")
+
+
+def cancel_job(job_id: int) -> None:
+    _job_op(CANCEL_JOB, job_id, f"Couldn't cancel job {job_id}")
+
+
+def job_state(job_id: int) -> int:
+    """The job's IPP job-state (JOB_PENDING … JOB_COMPLETED)."""
+    groups = _job_op(GET_JOB_ATTRIBUTES, job_id, f"Couldn't read job {job_id}",
+                     [(KEYWORD, "requested-attributes", ["job-state"])])
+    return next((g["job-state"][0] for _, g in groups if "job-state" in g), JOB_PENDING)

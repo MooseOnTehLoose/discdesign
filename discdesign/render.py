@@ -1758,7 +1758,7 @@ def calibration_page(path_or_buf, offset_x=0.0, offset_y=0.0):
     c.save()
 
 
-def duplex_test(path_or_buf, paper="letter", cards=False):
+def duplex_test(path_or_buf, paper="letter", cards=False, pages: list | None = None):
     """Two pages for working out manual duplex (printers without an auto-duplexer).
     Print page 1, reload the sheet to print page 2 on its back, then check.
     cards=False tests the landscape booklet, cards=True the portrait card sheet."""
@@ -1780,6 +1780,7 @@ def duplex_test(path_or_buf, paper="letter", cards=False):
         turn = "Turn it over like a book page (left-right, holding it sideways)"
     c = Canvas(path_or_buf, pagesize=(W * mm, H * mm))
     c.setTitle("Manual duplex test" + (" - cards" if cards else " - booklet"))
+    c._dd_pages = pages
     for side in (1, 2):
         c.setPageSize((W * mm, H * mm))
         c.setStrokeColor(Color(0, 0, 0))
@@ -1809,6 +1810,9 @@ def duplex_test(path_or_buf, paper="letter", cards=False):
             y_text = max(b[1] + b[3] for b in boxes) + 4 + 4.5 * len(lines)
         for i, ln in enumerate(lines):
             c.drawString(12 * mm, (y_text - i * 4.5) * mm, ln)
+        c._dd_page_label = f"Duplex test side {side}"
+        # turned over left-right: on the landscape booklet sheet that's the short edge
+        c._dd_page_side, c._dd_page_flip = ("front", "back")[side - 1], "long" if cards else "short"
         c.showPage()
     c.save()
 
