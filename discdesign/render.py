@@ -336,10 +336,12 @@ ELEMENT_LABELS = {
     "spine.text": "Spine text", "spine.catalog": "Spine catalogue number",
     "title": "Title", "artist": "Artist", "ring": "Accent ring", "number": "Disc number",
     "subtitle": "Disc title", "tracks": "Track list",
+    "tray_in.art": "Artwork", "tray_in.title": "Title",
 }
 SCOPE_LABELS = {
     "booklet_out": "Booklet outside", "booklet_in": "Booklet inside", "card_front": "Front card",
-    "card_back": "Card back", "tray": "Tray card", "slim": "Slim insert", "disc": "Disc label",
+    "card_back": "Card back", "tray": "Tray card", "tray_back": "Tray card inside", "slim": "Slim insert",
+    "disc": "Disc label",
 }
 
 
@@ -1019,6 +1021,35 @@ def piece_tray(ctx):
                  TRAY_W, TRAY_H, draw, folds=(TRAY_SPINE, TRAY_W - TRAY_SPINE), scope="tray")
 
 
+def tray_inside_image(p: Project) -> str:
+    return p.images.tray_inside or p.images.inside or p.images.front
+
+
+def piece_tray_back(ctx):
+    """The inside of the tray card: under the disc, seen through a clear tray and a clear
+    or printed disc. Art over the whole card (spines too: they show at the tray's edges)."""
+    def draw(c):
+        p = ctx.p
+        W, H, b = TRAY_W * mm, TRAY_H * mm, ctx.bleed
+        _fill_bg(c, ctx, W, H)
+        img = tray_inside_image(p)
+        with element(c, ctx, "tray_in.art", 0, 0):
+            if img:
+                draw_image_cover(c, img, -b, -b, W + 2 * b, H + 2 * b)
+            c.dd_box(-b, -b, W + 2 * b, H + 2 * b)
+        if not img:                     # no art: the title, small, in the middle of the tray
+            name = _album_name(p)
+            s = fit_size(name, ctx.bold, 12, W - 2 * TRAY_SPINE * mm - 16 * mm)
+            with element(c, ctx, "tray_in.title", W / 2, H / 2) as el:
+                c.setFillColor(el.color(ctx.fg))
+                c.setFont(ctx.bold, s)
+                c.drawCentredString(W / 2, H / 2 - s / 3, name)
+                c.dd_box(W / 2 - stringWidth(name, ctx.bold, s) / 2, H / 2 - s / 2,
+                         stringWidth(name, ctx.bold, s), s)
+    return Piece("standard_tray", f"Tray card inside: {_album_name(ctx.p)}", TRAY_W, TRAY_H, draw,
+                 side2=True, scope="tray_back")
+
+
 def piece_slim(ctx):
     def draw(c):
         p = ctx.p
@@ -1247,12 +1278,13 @@ def layout_sheets(c: Canvas, items: list[tuple["Ctx", Piece, Piece | None]]):
             if above:
                 _caption(c, (x + 8) * mm, (yy + pc.h + mark - 2.5) * mm, pc.title)
         backs = [s for s in spots if s[2] is not None]
+        flip = "long" if W <= H else "short"    # turned over left-right
         if backs:
-            _caption(c, 20 * mm, 8 * mm, "Next page is the back of this sheet (track lists): print it on the "
-                                         "back (auto duplex = flip on long edge; manual = see the card duplex test).")
+            _caption(c, 20 * mm, 8 * mm, f"Next page is the back of this sheet: print it on the back "
+                                         f"(auto duplex = flip on {flip} edge; manual = see the card duplex test).")
         c._dd_page_label = names
         if backs:
-            c._dd_page_side, c._dd_page_flip = "front", "long"
+            c._dd_page_side, c._dd_page_flip = "front", flip
         _cut_page(c, W, H, names)
         c.showPage()
         if backs:
@@ -1262,10 +1294,11 @@ def layout_sheets(c: Canvas, items: list[tuple["Ctx", Piece, Piece | None]]):
             for cx, pc, back, x, yy in backs:
                 bx = W - x - back.w       # behind its front once the sheet is turned over left-right
                 _draw_piece_at(c, cx, back, bx * mm, yy * mm, crop)
-            _caption(c, 20 * mm, (H - 8) * mm, "Card backs: print on the back of the previous sheet.")
-            c._dd_page_side, c._dd_page_flip = "back", "long"
+            _caption(c, 20 * mm, (H - 8) * mm, "Back of the previous sheet: print it on the other side.")
+            c._dd_page_side, c._dd_page_flip = "back", flip
+            many = len({id(s[0]) for s in backs}) > 1
             c._dd_page_label = "Back of the sheet: " + " + ".join(
-                "Card back" + (f" ({_album_name(cx.p)})" if len(backs) > 1 else "") for cx, *_ in backs)
+                _short_title(back) + (f" ({_album_name(cx.p)})" if many else "") for cx, _pc, back, *_ in backs)
             c.showPage()
 
 
@@ -1834,9 +1867,10 @@ def render_pdf(projects, out, pieces: list[str] | None = None, outlines=False, l
     if single:
         items += [(cx, piece_front_single(cx), piece_single_back(cx) if o.single_back else None)
                   for cx in ctxs]
-    for k, make in (("standard_tray", piece_tray), ("slim", piece_slim)):
-        if k in keys:
-            items += [(cx, make(cx), None) for cx in ctxs]
+    if "standard_tray" in keys:
+        items += [(cx, piece_tray(cx), piece_tray_back(cx) if o.tray_back else None) for cx in ctxs]
+    if "slim" in keys:
+        items += [(cx, piece_slim(cx), None) for cx in ctxs]
     if items:
         layout_sheets(c, items)
         did = True
@@ -1947,6 +1981,8 @@ def _render_preview(proj, key, batch, buf, canvas, ctx_of, album):
         pieces = [piece_front_single(ctx)]
     elif key == "card_back":
         pieces = [piece_single_back(ctx)]
+    elif key == "tray_back":
+        pieces = [piece_tray_back(ctx)]
     else:
         pieces = insert_pieces(ctx, [key])
     c = canvas()
@@ -1980,7 +2016,10 @@ def preview_keys(proj: Project, n_albums: int = 1) -> list[tuple[str, str]]:
                 keys.append(("card_back_sheet", "Card back sheet (both albums)"))
     else:
         keys += [("booklet_outside", "Booklet outside"), ("booklet_inside", "Booklet inside")]
-    keys += [("standard_tray", "Tray card"), ("slim", "Slim insert"),
+    keys.append(("standard_tray", "Tray card"))
+    if o.tray_back:
+        keys.append(("tray_back", "Tray card inside"))
+    keys += [("slim", "Slim insert"),
              ("disc_labels", "Disc labels (both albums)" if n_albums > 1 else "Disc labels"),
              ("disc_print", "Printable disc")]
     return keys

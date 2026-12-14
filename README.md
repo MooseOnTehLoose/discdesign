@@ -44,6 +44,16 @@ Point it at an album folder and it fills everything in:
 Track titles in any script print correctly: DejaVu/Liberation/Noto are used when installed, with
 automatic fallback to a CJK font (Droid Sans Fallback, MS Gothic …) for characters they lack.
 
+## Tray card inside (clear jewel cases)
+
+In a clear jewel case the back of the tray card sits right under the disc and shows through
+the tray. Turn on **Print Tray Card Inside** (Style page, Standard Case) to print art there:
+the *Tray Card Inside* image (Artwork page), else the booklet inside image, else the front
+cover, over the whole card; with no art at all, the album's title in the middle. Its parts can
+be moved, formatted or hidden like any other. It prints on the back of the tray card's sheet,
+mirrored to land behind the tray card when the sheet is turned over left-right (automatically
+on a two-sided printer, or by hand). `discdesign render --tray-back` does the same.
+
 ## Printing: three jobs, three printers
 
 What prints needs three kinds of media, so it goes out as three print jobs, each to its own

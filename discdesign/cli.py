@@ -72,7 +72,7 @@ def _summary(proj: Project, warnings: list[str]):
                 print(f"        {t.credits}")
             if t.samples:
                 print(f"        Samples {'; '.join(t.samples)}")
-    for k in ("front", "back", "inside", "disc"):
+    for k in ("front", "back", "inside", "disc", "tray_inside"):
         v = getattr(proj.images, k)
         if v:
             print(f"  {k} image: {v}")
@@ -131,6 +131,8 @@ def main(argv=None):
                    help="120 mm front card instead of a folded booklet")
     r.add_argument("--single-back", action="store_true",
                    help="with --single-front: print the track list on the card's back (2-sided)")
+    r.add_argument("--tray-back", action="store_true",
+                   help="print art on the inside of the tray card, seen through a clear tray (2-sided)")
     r.add_argument("--rotate-card-backs", action="store_true",
                    help="turn the card-back page 180° (for manual duplex reloading)")
     r.add_argument("--no-crop-marks", action="store_true")
@@ -327,6 +329,8 @@ def main(argv=None):
             o.standard_front = "single"
         if args.single_back:
             o.single_back = True
+        if args.tray_back:
+            o.tray_back = True
         if args.no_crop_marks:
             o.crop_marks = False
         if args.rotate_inside:

@@ -55,7 +55,9 @@ CREASE_MODES = [("emboss", "Embossing tool"), ("score", "Light blade score"),
 IMAGE_SLOTS = [("front", "Front Cover", "Booklet front, slim front, and the disc label if no disc art"),
                ("back", "Back / Tray", "Tray card and slim-case back background"),
                ("inside", "Booklet Inside", "Background for the credits panel"),
-               ("disc", "Disc Label", "Art for the Avery 8692 labels")]
+               ("disc", "Disc Label", "Art for the Avery 8692 labels"),
+               ("tray_inside", "Tray Card Inside", "Seen through a clear tray under the disc (else Booklet Inside, "
+                                                   "then Front Cover)")]
 
 
 def parse_time(text: str) -> float | None:
@@ -956,6 +958,10 @@ class Window(Adw.ApplicationWindow):
             lambda v: setattr(out(), "single_back", v),
             "Single card: print the track list on its back, seen inside the lid when the case is open")
         self.single_back_row.connect("notify::active", lambda *_: None if self._loading else self.refresh_preview_keys())
+        tb = self._switch(
+            g, "Print Tray Card Inside", lambda: out().tray_back, lambda v: setattr(out(), "tray_back", v),
+            "Art on the back of the tray card, seen through a clear tray under the disc (two-sided)")
+        tb.connect("notify::active", lambda *_: None if self._loading else self.refresh_preview_keys())
 
         g = Adw.PreferencesGroup(title="Disc Label")
         page.add(g)
@@ -1171,7 +1177,7 @@ class Window(Adw.ApplicationWindow):
             g, "Marks", MARKS, lambda: "reg" if out().cut_marks else ("crop" if out().crop_marks else "none"),
             self._set_marks, subtitle="Registration marks are needed to cut the sheets out on the Cameo")
         self.auto_duplex_row = Adw.SwitchRow(title="Print Both Sides Automatically",
-                                             subtitle="Booklets and card backs; this printer turns the sheet over")
+                                             subtitle="Booklets, card backs and tray card insides; this printer turns the sheet over")
         self.auto_duplex_row.set_active(AppSettings.load().auto_duplex)
         self.auto_duplex_row.connect("notify::active", self._on_auto_duplex)
         g.add(self.auto_duplex_row)
@@ -2976,7 +2982,7 @@ class Window(Adw.ApplicationWindow):
         self.project_path = path
         self._set_warnings([])
         self.load_into_ui()
-        missing = [k for k in ("front", "back", "inside", "disc")
+        missing = [k for k in ("front", "back", "inside", "disc", "tray_inside")
                    if getattr(proj.images, k) and not Path(getattr(proj.images, k)).exists()]
         if missing:
             self.toast("Some artwork can't be found: " + ", ".join(missing), timeout=6)

@@ -42,6 +42,7 @@ class Images:
     back: str = ""            # tray card / slim-case back background
     inside: str = ""          # booklet inside background
     disc: str = ""            # disc label art (falls back to front)
+    tray_inside: str = ""     # inside of the tray card, seen through a clear tray (falls back to inside, front)
 
 
 @dataclass
@@ -129,6 +130,7 @@ class Output:
     paper: str = "letter"               # letter | a4
     standard_front: str = "booklet"     # booklet (4-panel, folded) | single (one card)
     single_back: bool = False           # single card: track list printed on its back
+    tray_back: bool = False             # tray card: art printed on its inside (seen through a clear tray)
     pieces: list[str] = field(default_factory=lambda: [
         "standard_front", "standard_tray", "slim", "disc_labels"])
     crop_marks: bool = True
