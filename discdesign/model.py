@@ -53,8 +53,9 @@ class ElementStyle:
     scale: float = 1.0       # size, x the layout's own size
     font: str = ""           # "" = the album font; else a family (Sans | Serif | Mono ...)
     color: str = ""          # "" = the colour the design gives it
-    effect: str = ""         # "" = the album's text outline; none | outline | box
+    effect: str = ""         # "" = the album's text effect; else as Style.text_effect
     effect_color: str = ""   # "" = the album's outline colour
+    effect_strength: float = -1.0   # < 0 = the album's; else as Style.effect_strength
     box_shape: str = ""      # "" = the album's box corners; rounded | square
     hidden: bool = False
 
@@ -81,18 +82,33 @@ class ElementStyle:
 
 @dataclass
 class Style:
-    font: str = "Sans"                  # Sans | Serif | Mono
+    font: str = "Sans"                  # Sans | Serif | Mono, or any installed TrueType family
     background: str = "#101418"
     text: str = "#f2f2f2"
     accent: str = "#e0a84a"
     title_on_front: bool = True         # overlay title/artist on the front cover
+    title_bar: bool = False             # a bar across the cover art, behind that title and artist
+    title_bar_color: str = ""           # "" = the background colour, which the text is readable on
     show_track_credits: bool = True
     show_durations: bool = True
     disc_text_curved: bool = True       # arc the title around the disc label
+    # behind the disc's title and artist: a bar across the disc (straight text), or an arc
+    # behind each, on one circle (curved text)
+    disc_bar: bool = False
+    disc_bar_color: str = "#000000"
+    disc_bar_mm: float = 14.5           # the straight bar's height
+    disc_arc_mm: float = 8.0            # the arcs' width
+    disc_arc_top: float = 120.0         # how far each arc goes round, degrees (both 180: a full ring)
+    disc_arc_bottom: float = 120.0
+    disc_arc_radius: float = 0.0        # rounds the arcs' ends, mm (0: square; half the width: fully round)
     disc_show_tracks: bool = False      # print a short track list on the disc
-    disc_hub_ring: bool = True          # accent-coloured ring around the disc's hub
-    text_effect: str = "none"           # none | outline | box: makes text readable on busy art
-    effect_color: str = "#000000"       # colour of that outline or box
+    disc_hub_ring: bool = False         # accent-coloured ring around the disc's hub
+    disc_ring_mm: float = 0.3           # and its width
+    # makes text readable on busy art: none | outline | box | frosted (blurred art in a
+    # tinted box) | blur (the art blurred behind it) | scrim (a soft-edged shade)
+    text_effect: str = "none"
+    effect_color: str = "#000000"       # colour of that outline or box, frosted tint or scrim
+    effect_strength: float = 0.5        # 0..1: how strong frosted, blur and scrim are
     box_shape: str = "rounded"          # the box's corners: rounded | square
     # per-element changes, by element id (e.g. "tray/back.tracklist"): ElementStyle dicts
     elements: dict[str, dict] = field(default_factory=dict)
@@ -125,6 +141,14 @@ class Style:
     image_dim: float = 0.35             # 0..1 darkening behind text on images
 
 
+# jewel cases: key, name, what it takes. "" in Output.case_type = never chosen (older projects)
+CASES = [
+    ("clear", "Regular Jewel Case", "Clear tray: the tray card's inside shows under the disc"),
+    ("black", "Black Jewel Case", "Black tray holding the disc, which hides the tray card's inside"),
+    ("slim", "Slim Case", "Thin case with one folded insert and no tray card"),
+]
+
+
 @dataclass
 class Output:
     paper: str = "letter"               # letter | a4
@@ -133,6 +157,8 @@ class Output:
     tray_back: bool = False             # tray card: art printed on its inside (seen through a clear tray)
     pieces: list[str] = field(default_factory=lambda: [
         "standard_front", "standard_tray", "disc_labels"])   # slim: its own case, chosen instead
+    case_type: str = ""                 # clear | black | slim (CASES); "" = not chosen
+    disc_kind: str = ""                 # label (plain CD-R) | printed (printable disc); "" = not chosen
     crop_marks: bool = True
     # Manual duplex (e.g. Canon PIXMA G620, which has no auto-duplexer): if the
     # booklet's second side comes out upside down after reloading, set this.
@@ -145,14 +171,17 @@ class Output:
     # Avery 8692 printer calibration, millimetres (+x right, +y down)
     label_offset_x_mm: float = 0.0
     label_offset_y_mm: float = 0.0
+    label_position: int = 1             # where the first label goes: 1 top, 2 bottom, 0 = fill both
     label_copies: int = 1               # sheets of disc labels to print
     # ---- printing straight onto printable discs (Canon disc tray, e.g. TS702a)
-    disc_outer_mm: float = 118.0        # printable diameter
-    disc_inner_mm: float = 41.0         # hub left unprinted (hub-printable discs: ~22)
+    # printable discs: the default is the CMC Pro WaterShield template (render.DISC_TYPES)
+    disc_outer_mm: float = 117.5        # printable diameter
+    disc_inner_mm: float = 24.0         # hub left unprinted (non-hub-printable discs: ~41)
     disc_offset_x_mm: float = 0.0       # tray alignment, + moves the print right
     disc_offset_y_mm: float = 0.0       # + moves the print down (toward the disc's bottom)
     disc_copies: int = 1                # times to print each disc
-    disc_tone: float = 1.0              # 0..1: darken/add contrast against the disc's light print
+    disc_tone: float = 1.0              # 0..1: correct for how the disc's surface prints
+    disc_media: str = "glossy"          # glossy | matte: the disc's surface (render.DISC_RESPONSES)
     # ---- Silhouette Cameo print & cut
     cut_marks: bool = True              # print registration marks (and no crop marks)
     cutter: str = ""                    # Bluetooth name or address of the Cameo
@@ -176,6 +205,19 @@ class Output:
     burn_speed: int = 0                 # 0 = the drive's choice
     burn_gap: float = 0.0               # seconds between tracks (0 = gapless, as the files are)
     burn_cd_text: bool = True
+
+
+def apply_case(out: Output, case: str) -> None:
+    """Choose the jewel case, and switch the insert pieces to ones that fit it."""
+    out.case_type = case
+    rest = [k for k in out.pieces if k not in ("standard_front", "standard_tray", "slim")]
+    if case == "slim":
+        out.pieces = ["slim"] + rest
+    else:
+        std = [k for k in ("standard_front", "standard_tray") if k in out.pieces]
+        out.pieces = (std or ["standard_front", "standard_tray"]) + rest
+    if case != "clear":
+        out.tray_back = False           # nothing to see it through
 
 
 @dataclass
@@ -230,6 +272,12 @@ class Project:
         p.images = build(Images, d.get("images"))
         p.style = Style.from_dict(d.get("style"))
         p.output = build(Output, d.get("output"))
+        if p.output.case_type not in [c[0] for c in CASES]:
+            p.output.case_type = ""
+        if p.output.label_position not in (0, 1, 2):
+            p.output.label_position = 1
+        if p.output.disc_kind not in ("label", "printed"):
+            p.output.disc_kind = ""
         pcs = p.output.pieces
         if "slim" in pcs and ("standard_front" in pcs or "standard_tray" in pcs):
             p.output.pieces = [k for k in pcs if k != "slim"]   # older projects: one case or the other
