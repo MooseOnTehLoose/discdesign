@@ -16,6 +16,7 @@ import io
 from dataclasses import dataclass, field
 
 from . import ipp
+from .render import one_at_a_time
 
 # Disc tray job: the PPD page size and options of a Canon driverless queue (the TS702a's
 # IPP media-col-database: 120 x 120 mm, source and type "disc"). High quality: Normal
@@ -65,6 +66,7 @@ def split(pages: list[dict], auto_duplex: bool) -> list[Part]:
     return parts
 
 
+@one_at_a_time
 def extract(pdf: bytes, pages: list[int]) -> bytes:
     """Those pages of *pdf*, as a PDF of their own."""
     import pypdfium2 as pdfium

@@ -81,6 +81,41 @@ class ElementStyle:
 
 
 @dataclass
+class TrackLayout:
+    """How one piece lays its track list out (Style.track_layouts)."""
+    columns: int = 0         # 1 to 4; 0 = as many as suit the piece
+    size: float = 0.0        # largest text size, points; 0 = automatic. Long lists still shrink to fit
+    spacing: float = 1.0     # line height of the tracks, x the normal one
+    numbers: bool = True     # track numbers
+    align: str = "top"       # top | middle: where a list shorter than its space goes
+
+    @classmethod
+    def from_dict(cls, d) -> "TrackLayout":
+        out = cls()
+        if not isinstance(d, dict):
+            return out
+
+        def num(key, lo, hi):
+            v = d.get(key)
+            return min(max(v, lo), hi) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+        if num("columns", 0, 4) is not None:
+            out.columns = int(num("columns", 0, 4))
+        if num("size", 4, 20) is not None and d["size"] > 0:
+            out.size = float(num("size", 4, 20))
+        if num("spacing", 0.8, 2) is not None:
+            out.spacing = float(num("spacing", 0.8, 2))
+        if isinstance(d.get("numbers"), bool):
+            out.numbers = d["numbers"]
+        if d.get("align") in ("top", "middle"):
+            out.align = d["align"]
+        return out
+
+    def to_dict(self) -> dict:
+        """Only what differs from the defaults."""
+        return {f.name: getattr(self, f.name) for f in fields(self) if getattr(self, f.name) != f.default}
+
+
+@dataclass
 class Style:
     font: str = "Sans"                  # Sans | Serif | Mono, or any installed TrueType family
     background: str = "#101418"
@@ -89,9 +124,12 @@ class Style:
     title_on_front: bool = True         # overlay title/artist on the front cover
     title_bar: bool = False             # a bar across the cover art, behind that title and artist
     title_bar_color: str = ""           # "" = the background colour, which the text is readable on
-    show_track_credits: bool = True
+    show_track_credits: bool = True     # credits and samples under each track (not the tray card's)
+    tray_track_credits: bool = False    # and on the tray card, which has less room
+    tray_credits: bool = False          # the album's credits on the tray card, under the track list
     show_durations: bool = True
     disc_text_curved: bool = True       # arc the title around the disc label
+    disc_text_mm: float = 8.3           # curved text: from the disc's printed edge to the middle of the line
     # behind the disc's title and artist: a bar across the disc (straight text), or an arc
     # behind each, on one circle (curved text)
     disc_bar: bool = False
@@ -112,6 +150,18 @@ class Style:
     box_shape: str = "rounded"          # the box's corners: rounded | square
     # per-element changes, by element id (e.g. "tray/back.tracklist"): ElementStyle dicts
     elements: dict[str, dict] = field(default_factory=dict)
+    # the track list's layout by piece (tray | booklet_in | card_back | slim | disc): TrackLayout dicts
+    track_layouts: dict[str, dict] = field(default_factory=dict)
+
+    def track_layout(self, piece: str) -> TrackLayout:
+        return TrackLayout.from_dict(self.track_layouts.get(piece))
+
+    def set_track_layout(self, piece: str, tl: TrackLayout) -> None:
+        d = tl.to_dict()
+        if d:
+            self.track_layouts[piece] = d
+        else:
+            self.track_layouts.pop(piece, None)
 
     def element(self, eid: str) -> ElementStyle:
         return ElementStyle.from_dict(self.elements.get(eid))
@@ -128,12 +178,19 @@ class Style:
         if not isinstance(d, dict):
             return cls()
         names = {f.name for f in fields(cls)}
-        st = cls(**{k: v for k, v in d.items() if k in names and k != "elements"})
+        st = cls(**{k: v for k, v in d.items() if k in names and k not in ("elements", "track_layouts")})
         els = d.get("elements")
         if isinstance(els, dict):
             st.elements = {k: ElementStyle.from_dict(v).to_dict() for k, v in els.items()
                            if isinstance(k, str)}
             st.elements = {k: v for k, v in st.elements.items() if v}
+        tls = d.get("track_layouts")
+        if isinstance(tls, dict):
+            st.track_layouts = {k: TrackLayout.from_dict(v).to_dict() for k, v in tls.items()
+                                if isinstance(k, str)}
+            st.track_layouts = {k: v for k, v in st.track_layouts.items() if v}
+        if "tray_credits" not in d and d.get("show_track_credits") is False:
+            st.tray_credits = True      # older projects: the tray card gave these instead
         return st
     show_bio: bool = True               # artist biography on the booklet's outside back
     samples_qr: bool = True             # QR code to samples_url on the booklet's outside back

@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import io
 import math
+import threading
 from contextlib import contextmanager
-from dataclasses import dataclass
-from functools import lru_cache
+from dataclasses import dataclass, replace
+from functools import lru_cache, wraps
 from typing import Callable
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageMath, ImageOps
@@ -23,7 +24,20 @@ from reportlab.pdfgen.canvas import FILL_EVEN_ODD
 from reportlab.pdfgen.canvas import Canvas as _RLCanvas
 
 from . import fonts
-from .model import Disc, ElementStyle, Project, fmt_time
+from .model import Disc, ElementStyle, Project, TrackLayout, fmt_time
+
+# The app draws from several threads (preview, printing, cut list), but pdfium isn't thread-safe
+# and the image caches are shared: whatever draws or reads a PDF holds this lock.
+RENDER_LOCK = threading.RLock()
+
+
+def one_at_a_time(fn):
+    @wraps(fn)
+    def locked(*args, **kwargs):
+        with RENDER_LOCK:
+            return fn(*args, **kwargs)
+    return locked
+
 
 # ------------------------------------------------------------------ geometry (mm)
 
@@ -569,36 +583,48 @@ def element(c: "Canvas", ctx: "Ctx", name: str, x: float, y: float):
 
 @dataclass
 class _Item:
-    kind: str           # header | track | credit
+    kind: str           # header | track | more (the rest of a long title) | credit
     text: str = ""
     num: str = ""
     dur: str = ""
     artist: str = ""
+    gap: float = 1.0    # line height, x the normal one (extra room goes above the line)
+
+
+def _track_layout(c: Canvas, ctx: Ctx) -> TrackLayout:
+    """The track list layout chosen for the piece being drawn."""
+    return ctx.p.style.track_layout(getattr(c, "_dd_scope", ""))
+
+
+def _num_indent(num_w, s):
+    """How far the titles start from the left of the column."""
+    return num_w + s * 0.55 if num_w else 0
 
 
 def _tracklist_items(ctx: Ctx, discs: list[Disc], with_credits: bool,
-                     headers: bool = True) -> list[_Item]:
+                     headers: bool = True, tl: TrackLayout | None = None) -> list[_Item]:
     items = []
+    tl = tl or TrackLayout()
     multi = len(ctx.p.discs) > 1 and headers
     for d in discs:
         if multi:
             head = f"Disc {d.number}" + (f" · {d.title}" if d.title else "")
             if ctx.p.style.show_durations and d.total_seconds:
                 head += f"  ({fmt_time(d.total_seconds)})"
-            items.append(_Item("header", head))
+            items.append(_Item("header", head, gap=tl.spacing))
         for t in d.tracks:
-            items.append(_Item("track", t.title or "Untitled", f"{t.number}.",
+            items.append(_Item("track", t.title or "Untitled", f"{t.number}." if tl.numbers else "",
                                fmt_time(t.duration) if (t.duration and ctx.p.style.show_durations) else "",
-                               t.artist))
-            if with_credits and t.credits and ctx.p.style.show_track_credits:
+                               t.artist, tl.spacing))
+            if with_credits and t.credits:
                 items.append(_Item("credit", t.credits))
-            if with_credits and t.samples and ctx.p.style.show_track_credits:
+            if with_credits and t.samples:
                 items.append(_Item("credit", "Samples " + "; ".join(t.samples)))
     return items
 
 
 def _item_h(it: _Item, s: float) -> float:
-    return {"header": s * 1.75, "track": s * 1.32, "credit": s * 1.12}[it.kind]
+    return {"header": s * 1.75, "track": s * 1.32, "more": s * 1.15, "credit": s * 1.12}[it.kind] * it.gap
 
 
 def _split_columns(items, s, ncols):
@@ -613,7 +639,7 @@ def _split_columns(items, s, ncols):
         acc += _item_h(it, s)
         # break after a track/credit group, never right after a header
         if (len(cols) < ncols - 1 and acc >= target - s * 0.6 and it.kind != "header"
-                and (nxt is None or nxt.kind != "credit")):
+                and (nxt is None or nxt.kind not in ("credit", "more"))):
             cols.append(cur)
             cur, acc = [], 0.0
     cols.append(cur)
@@ -621,52 +647,91 @@ def _split_columns(items, s, ncols):
 
 
 def draw_tracklist(c: Canvas, ctx: Ctx, discs, x, y_top, w, h, max_size=10.5,
-                   min_size=4.5, with_credits=True, align_center=False, headers=True):
-    """Draw the track list inside the box (points), shrinking / splitting to fit."""
-    base = _tracklist_items(ctx, discs, with_credits, headers)
+                   min_size=4.5, with_credits=True, headers=True):
+    """Draw the track list inside the box (points), shrinking / splitting to fit. A list still
+    too long has its credit lines shortened, then left out, rather than lose tracks."""
+    tl = _track_layout(c, ctx)
+    base = _tracklist_items(ctx, discs, with_credits, headers, tl)
     if not base:
         return
     gutter = 5 * mm
+    if tl.size:
+        max_size, min_size = tl.size, min(min_size, tl.size)
 
-    def layout(s, ncols):
-        """The items with credit lines wrapped to the column (at most 3 lines each)."""
+    def layout(s, ncols, most=3):
+        """The items with credit lines wrapped to the column (at most *most* lines each), and
+        in columns the user asked for, long titles too."""
         col_w = (w - gutter * (ncols - 1)) / ncols
-        indent = max([stringWidth(i.num, ctx.reg, s) for i in base if i.kind == "track"] or [0]) + s * 0.55
+        indent = _num_indent(max([stringWidth(i.num, ctx.reg, s) for i in base if i.kind == "track"] or [0]), s)
         fs = s * 0.76
         out = []
         for it in base:
+            if it.kind == "track" and tl.columns:
+                lines = simpleSplit(it.text, ctx.reg, s, max(10, title_room(s, ncols))) or [it.text]
+                if len(lines) > 1:
+                    out += [replace(it, text=lines[0], artist="")] + [_Item("more", ln) for ln in lines[1:]]
+                    out[-1].artist = it.artist
+                    continue
             if it.kind != "credit":
                 out.append(it)
                 continue
+            if not most:
+                continue
             lines = simpleSplit(it.text, ctx.ital, fs, max(10, col_w - indent)) or [it.text]
-            if len(lines) > 3:
-                lines = lines[:2] + [ellipsize(" ".join(lines[2:]), ctx.ital, fs, col_w - indent)]
+            if len(lines) > most:
+                lines = lines[:most - 1] + [ellipsize(" ".join(lines[most - 1:]), ctx.ital, fs, col_w - indent)]
             out += [_Item("credit", ln) for ln in lines]
         return out
 
-    def fits(s, ncols):
-        cols = _split_columns(layout(s, ncols), s, ncols)
+    def fits(s, ncols, most=3):
+        cols = _split_columns(layout(s, ncols, most), s, ncols)
         return max(sum(_item_h(i, s) for i in col) for col in cols) <= h
 
+    def title_room(s, ncols):
+        tracks = [i for i in base if i.kind == "track"]
+        num_w = max([stringWidth(i.num, ctx.reg, s) for i in tracks] or [0])
+        dur_w = max([stringWidth(i.dur, ctx.reg, s) for i in tracks] or [0])
+        return (w - gutter * (ncols - 1)) / ncols - _num_indent(num_w, s) - (dur_w + s * 0.8 if dur_w else 0)
+
+    def titles_fit(s, ncols, wrapped=0.25):
+        """No title is cut short at size *s*, and wrapping them adds few lines (*wrapped*: per track)."""
+        room, over, n = title_room(s, ncols), 0, 0
+        for it in base:
+            if it.kind == "track":
+                n += 1
+                if stringWidth(it.text, ctx.reg, s) > room:
+                    over += len(simpleSplit(it.text, ctx.reg, s, max(10, room))) - 1
+                    if any(stringWidth(word, ctx.reg, s) > room for word in it.text.split()):
+                        return False
+        return over <= max(2, n * wrapped)
+
     sizes = [max_size - 0.25 * k for k in range(int((max_size - min_size) / 0.25) + 1)]
-    one = next((s for s in sizes if fits(s, 1)), None)
-    two = next((s for s in sizes if s <= 9.5 and fits(s, 2)), None) if w > 60 * mm else None
+    one = next((s for s in sizes if fits(s, 1) and (not tl.columns or titles_fit(s, 1))), None) \
+        if tl.columns in (0, 1) else None
+    two = next((s for s in sizes if s <= 9.5 and fits(s, 2)), None) if w > 60 * mm and not tl.columns else None
     if one is not None and (two is None or one >= 7 or one + 1.5 > two):
-        plan = (one, 1)
+        plan = (one, 1, 3)
     elif two is not None:
-        plan = (two, 2)
+        plan = (two, 2, 3)
     else:
-        plan = (min_size, 2 if w > 60 * mm else 1)
-    s, ncols = plan
-    items = layout(s, ncols)
+        n = tl.columns or (2 if w > 60 * mm else 1)
+        plan = next(((s, n, 3) for share in (0.25, 9) for s in sizes
+                     if tl.columns and titles_fit(s, n, share) and fits(s, n)), None) or \
+            next(((s, n, 3) for s in reversed(sizes) if tl.columns and fits(s, n)), None) or \
+            next(((s, n, most) for most in (2, 1, 0) for s in sizes if s >= min(5, max_size) and fits(s, n, most)),
+                 None) or \
+            next(((s, n, 0) for s in [min_size - 0.25 * k for k in range(int((min_size - 2) / 0.25) + 1)]
+                  if fits(s, n, 0)), (min_size, n, 0))
+    s, ncols, most = plan
+    items = layout(s, ncols, most)
     cols = _split_columns(items, s, ncols)
     col_w = (w - gutter * (ncols - 1)) / ncols
     num_w = max(stringWidth(i.num, ctx.reg, s) for i in items if i.kind == "track") if any(
         i.kind == "track" for i in items) else 0
     dur_w = max([stringWidth(i.dur, ctx.reg, s) for i in items if i.dur] or [0])
 
-    if align_center and ncols == 1:  # centre a short list vertically
-        used = sum(_item_h(i, s) for i in cols[0])
+    if tl.align == "middle":
+        used = max(sum(_item_h(i, s) for i in col) for col in cols)
         y_top -= max(0, (h - used) / 2)
 
     for ci, col in enumerate(cols):
@@ -685,14 +750,14 @@ def _draw_track_column(c: Canvas, ctx: Ctx, col, cx, y_top, col_w, h, s, num_w, 
             c.setFillColor(ctx.accent)
             c.setFont(ctx.bold, s * 1.02)
             c.drawString(cx, y + s * 0.35, ellipsize(it.text, ctx.bold, s * 1.02, col_w))
-        elif it.kind == "track":
+        elif it.kind in ("track", "more"):
             y -= ih
             base = y + s * 0.3
             c.setFillColor(ctx.accent)
             c.setFont(ctx.reg, s)
             c.drawRightString(cx + num_w, base, it.num)
             c.setFillColor(ctx.fg)
-            tx = cx + num_w + s * 0.55
+            tx = cx + _num_indent(num_w, s)
             avail = col_w - (tx - cx) - (dur_w + s * 0.8 if dur_w else 0)
             title = ellipsize(it.text, ctx.reg, s, avail)
             c.drawString(tx, base, title)
@@ -711,19 +776,20 @@ def _draw_track_column(c: Canvas, ctx: Ctx, col, cx, y_top, col_w, h, s, num_w, 
             c.setFillColor(ctx.muted)
             fs = s * 0.76
             c.setFont(ctx.ital, fs)
-            c.drawString(cx + num_w + s * 0.55, y + s * 0.3,
-                         ellipsize(it.text, ctx.ital, fs, col_w - num_w - s * 0.55))
+            tx = cx + _num_indent(num_w, s)
+            c.drawString(tx, y + s * 0.3, ellipsize(it.text, ctx.ital, fs, col_w - (tx - cx)))
 
 
 SPILL_SIZE = 8.0     # the booklet's track list goes on to the right page rather than print smaller
 
 
-def booklet_tracks(ctx: Ctx, discs, w, h_left, h_right):
+def booklet_tracks(ctx: Ctx, discs, w, h_left, h_right, tl: TrackLayout | None = None):
     """Lay the track list out for the booklet's inside: one full-width column on the left page,
     going on to the right page when it doesn't fit at a readable size. Credits and samples are
     wrapped in full; only a list too long for both pages has them shortened, or as a last resort left out.
     Returns (size, left items, right items, number width, length width)."""
-    base = _tracklist_items(ctx, discs, True)
+    tl = tl or TrackLayout()
+    base = _tracklist_items(ctx, discs, ctx.p.style.show_track_credits, tl=tl)
     if not base:
         return 0, [], [], 0, 0
 
@@ -734,7 +800,7 @@ def booklet_tracks(ctx: Ctx, discs, w, h_left, h_right):
     def groups(s, most=None):
         """The items by track, so a page never ends between a track and its credits."""
         num_w, _ = widths(s)
-        fs, cw = s * 0.76, w - num_w - s * 0.55
+        fs, cw = s * 0.76, w - _num_indent(num_w, s)
         out, head = [], []
         for it in base:
             if it.kind == "header":
@@ -751,7 +817,7 @@ def booklet_tracks(ctx: Ctx, discs, w, h_left, h_right):
 
     def titles_fit(s):
         num_w, dur_w = widths(s)
-        avail = w - num_w - s * 0.55 - (dur_w + s * 0.8 if dur_w else 0)
+        avail = w - _num_indent(num_w, s) - (dur_w + s * 0.8 if dur_w else 0)
         return all(stringWidth(i.text, ctx.reg, s)
                    + (stringWidth("  ", ctx.reg, s) + stringWidth(i.artist, ctx.ital, s * 0.88) if i.artist else 0)
                    <= avail for i in base if i.kind == "track")
@@ -769,9 +835,11 @@ def booklet_tracks(ctx: Ctx, discs, w, h_left, h_right):
                 over += gh
         return left, right, over <= h_right
 
-    sizes = [10.5 - 0.25 * k for k in range(25)]     # down to 4.5
-    good = [s for s in sizes if s < SPILL_SIZE or titles_fit(s)]
-    plan = next(((s, None) for s in good if s >= SPILL_SIZE and not split(s)[1]), None) or \
+    big = tl.size or 10.5
+    keep = min(SPILL_SIZE, big)
+    sizes = [big - 0.25 * k for k in range(int(max(0, big - 4.5) / 0.25) + 1)]     # down to 4.5
+    good = [s for s in sizes if s < keep or titles_fit(s)]
+    plan = next(((s, None) for s in good if s >= keep and not split(s)[1]), None) or \
         next(((s, None) for s in good if split(s)[2]), None) or \
         next(((s, n) for n in (6, 4, 3, 2, 1) for s in sizes if s >= 5 and split(s, n)[2]), None) or \
         next(((s, 0) for s in sizes + [4.25, 4.0, 3.75] if split(s, 0)[2]), (3.5, 0))   # titles only
@@ -1085,11 +1153,14 @@ def panel_front(c: Canvas, ctx: Ctx, x, y, w, h, bleed_edges=(True, True, True, 
 
 
 def panel_back_info(c: Canvas, ctx: Ctx, x, y, w, h, image="", tracklist=True,
-                    credits=False, header=True, edges=(True, True, True, True), spill=None):
-    """A back-of-case style panel: header, track list, footer. spill (the height free on the
+                    credits=False, header=True, edges=(True, True, True, True), spill=None, details=None):
+    """A back-of-case style panel: header, track list, footer. details: credits and samples
+    under each track (None: as the style says, unless the album's *credits* are here). spill (the height free on the
     facing page): lay the tracks out over both pages, and return what goes on that one,
     for panel_credits."""
     p = ctx.p
+    if details is None:
+        details = p.style.show_track_credits and not credits
     m = 7 * mm
     _art_background(c, ctx, image, x, y, w, h, edges, max(p.style.image_dim, 0.55))
     top = y + h - m
@@ -1127,16 +1198,20 @@ def panel_back_info(c: Canvas, ctx: Ctx, x, y, w, h, image="", tracklist=True,
             draw_paragraphs(c, ctx, p.credits, x + m, bottom + ch, w - 2 * m, ch,
                             max_size=6.5, min_size=4.5, color=ctx.muted, leading=1.25)
         bottom += ch + 2 * mm
-    if tracklist and spill is not None:
-        size, left, right, num_w, dur_w = booklet_tracks(ctx, p.discs, w - 2 * m, top - bottom, spill)
+    tl = _track_layout(c, ctx)
+    if tracklist and spill is not None and tl.columns < 2:      # columns of its own: all on this page
+        size, left, right, num_w, dur_w = booklet_tracks(ctx, p.discs, w - 2 * m, top - bottom, spill, tl)
         if left:
+            down = 0
+            if tl.align == "middle" and not right:
+                down = max(0, top - bottom - sum(_item_h(i, size) for i in left)) / 2
             with element(c, ctx, "back.tracklist", x + m, top):
-                _draw_track_column(c, ctx, left, x + m, top, w - 2 * m, top - bottom, size, num_w, dur_w)
+                _draw_track_column(c, ctx, left, x + m, top - down, w - 2 * m, top - bottom, size, num_w, dur_w)
         return (size, right, num_w, dur_w) if right else None
     if tracklist:
         with element(c, ctx, "back.tracklist", x + m, top):
             draw_tracklist(c, ctx, p.discs, x + m, top, w - 2 * m, top - bottom,
-                           with_credits=not credits)
+                           with_credits=details)
 
 
 SPILL_M = 7 * mm        # the right page's margin when tracks go on there: the left page's
@@ -1419,7 +1494,7 @@ def piece_tray(ctx):
         W, H, S = TRAY_W * mm, TRAY_H * mm, TRAY_SPINE * mm
         _fill_bg(c, ctx, W, H)
         panel_back_info(c, ctx, S, 0, W - 2 * S, H, image=p.images.back,
-                        credits=not p.style.show_track_credits and bool(p.credits),
+                        credits=p.style.tray_credits and bool(p.credits), details=p.style.tray_track_credits,
                         edges=(False, True, False, True))
         _spine(c, ctx, 0, 0, S, H, 90, "left")
         _spine(c, ctx, W - S, 0, S, H, -90, "right")
@@ -1941,10 +2016,12 @@ def _disc_elements(c: Canvas, ctx: Ctx, disc: Disc, cx, cy, R, r_hole):
     multi = p.multi_disc
     if p.style.disc_text_curved:
         title, artist = p.title or "", (p.artist or "").upper()
-        rt, ra = R - 10 * mm, R - 6 * mm        # the lines' baselines
+        # how much further in than the usual 8.3 mm, short of the hub
+        inset = min(max(p.style.disc_text_mm, 3.5) * mm, R - r_hole - 5 * mm) - 8.3 * mm
+        rt, ra = R - 10 * mm - inset, R - 6 * mm - inset        # the lines' baselines
         if p.style.disc_bar:
             # both arcs lie on one circle, and each line runs along the middle of its arc
-            mid, lw = R - 8.3 * mm, max(0.5, p.style.disc_arc_mm) * mm
+            mid, lw = R - 8.3 * mm - inset, max(0.5, p.style.disc_arc_mm) * mm
             col = _col(p.style.disc_bar_color or "#000000")
 
             def half_caps(text, font, size):        # _arc_text shrinks a long line to 150 degrees
@@ -2106,6 +2183,7 @@ def layout_disc_prints(c: Canvas, ctxs, outline=False, copies=None):
             c.showPage()
 
 
+@one_at_a_time
 def disc_test_page(path_or_buf, out):
     """Alignment test for the disc tray: rings at the printable outer and
     inner diameters, a cross through the centre, 1 mm ticks along it, and a
@@ -2234,6 +2312,7 @@ def _tone_corrected(pdf_bytes: bytes, out, strength: float, title: str, ring=Non
     c.save()
 
 
+@one_at_a_time
 def render_disc_pdf(projects, out, outlines=False, tone: float | None = None,
                     hits: list | None = None, pages: list | None = None, copies: int | None = None):
     """One 120 x 120 mm page per disc, to print in the disc tray. tone
@@ -2265,6 +2344,7 @@ def render_disc_pdf(projects, out, outlines=False, tone: float | None = None,
                         ring=(cx, cy, outer / 2 * mm, inner / 2 * mm), response=response)
 
 
+@one_at_a_time
 def calibration_page(path_or_buf, offset_x=0.0, offset_y=0.0):
     """A test sheet for Avery 8692: print on plain paper, hold it against a label
     sheet up to a light, and measure how far the circles are off."""
@@ -2301,6 +2381,7 @@ def calibration_page(path_or_buf, offset_x=0.0, offset_y=0.0):
     c.save()
 
 
+@one_at_a_time
 def duplex_test(path_or_buf, paper="letter", cards=False, pages: list | None = None):
     """Two pages for working out manual duplex (printers without an auto-duplexer).
     Print page 1, reload the sheet to print page 2 on its back, then check.
@@ -2377,6 +2458,7 @@ def _batch(projects) -> list[Project]:
     return out
 
 
+@one_at_a_time
 def render_pdf(projects, out, pieces: list[str] | None = None, outlines=False, log: list | None = None,
                cut_marks: bool | None = None, hits: list | None = None, labels: list | None = None,
                pages: list | None = None):
@@ -2449,6 +2531,7 @@ def job_pieces(proj: Project, job: str) -> list[str]:
     return ["disc_labels"] if job == "labels" else []
 
 
+@one_at_a_time
 def render_job(projects, job: str, out, hits: list | None = None, pages: list | None = None,
                preview: bool = False):
     """One print job as a PDF. *pages* collects each page's {"label", "side", "flip"}
@@ -2466,6 +2549,7 @@ def render_job(projects, job: str, out, hits: list | None = None, pages: list | 
     render_pdf(projs, out, pieces=keys, hits=hits, pages=pages, outlines=preview and job == "labels")
 
 
+@one_at_a_time
 def render_job_preview(projects, job: str, page: int, hits: list | None = None,
                        pages: list | None = None) -> bytes:
     """A job for the preview: *hits* keeps the elements of its page *page* (1-based),
@@ -2478,6 +2562,7 @@ def render_job_preview(projects, job: str, page: int, hits: list | None = None,
     return buf.getvalue()
 
 
+@one_at_a_time
 def render_preview_pdf(proj: Project, key: str, batch: list[Project] | None = None,
                        hits: list | None = None, album: int = 0) -> bytes:
     """One piece on a page just big enough for it, or a whole sheet for the

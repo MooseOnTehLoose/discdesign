@@ -35,6 +35,22 @@ The bar at the bottom goes back and forwards, or straight to a step.
 The preview then lists only the pieces that fit. Change the choices later on the Style page (*Jewel
 Case*, *Disc Type*). Projects saved before this, and blank ones, list every piece until you choose.
 
+**Open**, **Close** and **Save** (its arrow has *Save As…*), next to New Project, are for project files.
+
+## Preferences
+
+Main menu → *Preferences* (Ctrl+,) has the settings that aren't part of one project:
+
+- **General**: light or dark, reopening the last project, the music folder, arrow key steps.
+- **Keyboard Shortcuts**: click one and press the new keys (Backspace for none).
+- **New Projects** and **New Project Style**: the case, disc and look new projects start with.
+- **Printing**, **Disc Labels**, **Printable Discs**, **Cutting**, **Burning**: printers, paper, marks,
+  alignment, cutter and burning settings. These are for new projects, and a change is also applied
+  to the open project. Until you change one, new projects copy the open project's settings.
+- **Online Lookup**: biography sources and keys.
+
+Alignment offsets belong to your printer or cutter, so new projects always get the last ones you set.
+
 ## Folder analysis
 
 Point it at an album folder and it fills everything in:
@@ -67,7 +83,7 @@ offered, and a font that refuses embedding prints in Sans.
 ## Tray card inside (clear jewel cases)
 
 In a clear jewel case the back of the tray card sits right under the disc and shows through
-the tray. Turn on **Print Tray Card Inside** (New Project, or Style page, Case) to print art there:
+the tray. Turn on **Print Tray Card Inside** (New Project, or Style → Global → Case) to print art there:
 the *Tray Card Inside* image (Artwork page), else the booklet inside image, else the front
 cover, over the whole card; with no art at all, the album's title in the middle. Its parts can
 be moved, formatted or hidden like any other. It prints on the back of the tray card's sheet,
@@ -97,9 +113,10 @@ sheets with track-list backs on the long edge, and one-sided sheets as a separat
 one-sided job, so nothing lands on the back of something else. Other printers get *Two-Sided
 by Hand* (print side 1, reload, print side 2) with its test sheets.
 
-The bar above the preview has a button for each piece (booklet outside, booklet inside, tray card,
-disc ...): click one to show it. The **Style** page then has the settings for that piece (the
-disc's only while a disc is shown), above the text, colours and saved designs all pieces share. On the **Print** page it has every sheet of every job as it prints (marks
+The bar across the top has **Global** and a button for each piece (booklet outside, booklet inside,
+tray card, disc ...). *Global* shows every piece at once (click one to go to it), and the **Style** page
+then has what they share: text, colours, track lengths, case and saved designs. With a piece chosen, the
+Style page has only that piece's own settings. On the **Print** page it has every sheet of every job as it prints (marks
 included); on the **Cut** page it shows the insert sheets with the cut (magenta) and fold
 (blue) lines; click a sheet in the Cut list to show it. Front cards, tray cards and slim
 inserts share a sheet when they fit: with registration marks a front card and a tray card fit
@@ -115,16 +132,23 @@ its options replace the page on the left (**Return To Design** or Esc goes back)
 - **Show**: hidden elements are left out of the print; the preview marks where they
   were with a red dashed box, so they can still be clicked and shown again.
 - **Size**, **Font**, **Own Colour**, **Text Effect**, its colour and **Box Corners** (rounded
-  or square): each overrides the album's setting (Style → Text) for this element only.
+  or square): each overrides the album's setting (Style → Global → Text) for this element only.
   Text effects: *Outline* and *Box* go round each line; *Frosted box* (the art blurred in a box
   tinted with the effect colour), *Blur behind* (the art blurred, fading out at the edges) and
   *Soft shade* (a soft-edged scrim of the effect colour) cover the whole element at once.
-  *Effect Strength* (Style → Text, 50% by default, or per element) sets how strong those three are:
+  *Effect Strength* (Style → Global → Text, 50% by default, or per element) sets how strong those three are:
   drag the slider or type a percentage in the box beside it.
 - **Position**: drag the element, use the arrow keys (0.5 mm; Shift: 5 mm), or type the
   distance in mm. **Reset This Element** puts it back.
 
-**Bar Behind Title** (Style → Front Cover, off by default) puts a solid bar across the whole front cover
+**Track lists** are laid out per piece (Style page, *Track List*): number of columns, largest text size,
+line spacing, position and track numbers. Text shrinks until every track fits, and in columns you
+choose, long titles take a second line. *Track Details* (credits and samples under each track) is on in
+the booklet and off on the tray card, which has less room; if they don't all fit there they are shortened.
+
+Curved disc text can be moved in and out with *Distance from Edge* (Style page, with a disc chosen).
+
+**Bar Behind Title** (Style → Booklet outside → Front Cover, off by default) puts a solid bar across the whole front cover
 behind the title and artist, instead of the art's fade to dark. *Bar Colour* starts as the
 background colour. The disc has a *Bar Behind Text* of its own (Style → Disc), black to start
 with: across the disc for straight text (*Curved Text* off), which sits near the top, or a ring
@@ -140,7 +164,7 @@ again.
 Each element is separate per piece: the booklet's track list and the tray card's are
 changed independently. Changes are saved with the project.
 
-**Designs** (Style page): *Save Design As…* stores the whole look (colours, font, the
+**Designs** (Style → Global): *Save Design As…* stores the whole look (colours, font, the
 Style settings and every element change) under a name; *Apply* uses a saved design on
 the open album; *New Albums Start With* picks one for every new project;
 *Reset* clears the element changes, and *Reset Design to Default* everything. Designs
@@ -176,9 +200,9 @@ are kept in `$XDG_CONFIG_HOME/discdesign/designs/` (Flatpak:
   each sample keeps its WhoSampled page (so pasting again never adds it twice), and a page for a
   different artist is flagged. "Was sampled in" lists are ignored. *Add Samples* fills the
   tracks' Samples fields and sets *Samples Page* (Album page) to the album's WhoSampled page,
-  which prints as a **QR code** on the booklet's outside back (Style → Contents → Samples QR Code; clear
+  which prints as a **QR code** on the booklet's outside back (Style → Booklet outside → Contents → Samples QR Code; clear
   the address for none). A second QR code, **Bandcamp**, goes beside it when Album →
-  *Bandcamp Page* has an address (Style → Contents → Bandcamp QR Code); *Look Up Online* fills that in
+  *Bandcamp Page* has an address (Style → Booklet outside → Contents → Bandcamp QR Code); *Look Up Online* fills that in
   from MusicBrainz: the album's Bandcamp page, else the artist's. Plain text without links works too, minus the links and the QR code. The search button on each track searches WhoSampled for that track;
   type what it lists into the track's Samples field. Without the GUI:
   `discdesign samples album.json copied-page.txt`; to keep the links, save the clipboard's HTML
@@ -332,12 +356,17 @@ so saved projects can find their artwork again. Your system fonts are used throu
 
 ## Printing directly
 
-The printer button next to **Export PDF** (Ctrl+P; Ctrl+Shift+P for only the current album, and
-the Export menu has both) opens the system print dialog and sends the same pages that Export PDF
-writes. The pages go to CUPS as they are, with scaling turned off (`print-scaling=none`), so they
-print at actual size. Pick the paper type (e.g. glossy photo paper) in the dialog's printer
-options. For the two-sided booklet and cards, print the pages one at a time with the dialog's
-page range.
+The **Print** button (Ctrl+P) prints what the preview is showing, and is named after it: *Print
+Booklet* (both sides), *Print Tray Card*, *Print Disc Labels*, *Print Disc* and so on. A piece printed
+this way is alone on its sheet. On the Print and Cut pages it prints the sheet you are looking at. Under
+Global it is **Print All** (Ctrl+Shift+P): choose from the list of what the project has, and each job
+goes to its own printer after the one before it was sent. The arrow next to it has the other pieces
+and the PDF exports.
+
+Printers are chosen on the Print page or in Preferences; without one, the system print dialog
+opens. The pages go to CUPS as they are, with scaling turned off (`print-scaling=none`), so they
+print at actual size. If a printer can't print both sides, Disc Design stops for you to turn the
+sheet over.
 
 From the command line, `render --print [PRINTER]` sends the pages straight to CUPS, with or
 without `-o` to keep the PDF as well. On a printer that can't print both sides, it stops before

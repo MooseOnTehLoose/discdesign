@@ -29,7 +29,7 @@ class NewProjectWizard(Adw.Dialog):
         self.created = False
         self._gen = 0            # which folder read is the current one
         self._filling = False
-        out = win.proj.output
+        out = win.new_output()
         self.case = out.case_type if out.case_type in [c[0] for c in CASES] else CASES[0][0]
         self.front = out.standard_front
         self.tray_inside = out.tray_back
