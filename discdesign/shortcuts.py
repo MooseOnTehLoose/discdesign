@@ -24,6 +24,7 @@ SHORTCUTS = {
         ("win.print-labels", "Print Disc Labels", []),
         ("win.print-discs", "Print on Discs", []),
         ("win.test-cut", "Test Cut", []),
+        ("win.test-crease", "Crease Test", []),
     ],
     "View": [(f"win.page-{key}", f"{title} Page", [f"<Alt>{i + 1}"]) for i, (key, title) in enumerate(PAGES)] + [
         ("win.piece-previous", "Previous Piece", ["<Control>Page_Up"]),

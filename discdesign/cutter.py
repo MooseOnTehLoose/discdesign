@@ -336,6 +336,46 @@ def build_test_cut(st: CutSettings, x: float = 10.0, y: float = 10.0) -> list[Cm
     return cmds
 
 
+TEST_CREASE_FORCES = (10, 15, 20, 25, 30)
+
+
+def test_crease_layout(forces=TEST_CREASE_FORCES, x: float = 10.0, y: float = 10.0):
+    """(creases, ticks, outline) of the crease test, in mm from the mat's top-left corner: a
+    40 mm fold line for each force, 12 mm apart, with as many short cuts above it as its place
+    in the row (1 tick: the first force), and a cut around the whole strip."""
+    creases, ticks = [], []
+    for k in range(len(forces)):
+        cx = x + 8 + 12 * k
+        creases.append([(cx, y + 9), (cx, y + 49)])
+        for t in range(k + 1):
+            tx = cx + (t - k / 2) * 1.5
+            ticks.append([(tx, y + 3), (tx, y + 6)])
+    w = 16 + 12 * (len(forces) - 1)
+    outline = [(x, y), (x + w, y), (x + w, y + 54), (x, y + 54), (x, y)]
+    return creases, ticks, outline
+
+
+def build_test_crease(st: CutSettings, forces=TEST_CREASE_FORCES, x: float = 10.0, y: float = 10.0) -> list[Cmd]:
+    """No registration: fold lines with the embossing tool (st.crease_holder, st.crease_speed),
+    one at each force, then the blade cuts the counting ticks and the strip out. Fold the strip
+    along each line: the lowest force that folds cleanly, without cracking the surface, wins."""
+    creases, ticks, outline = test_crease_layout(forces, x, y)
+    cmds = _start(st.mat)
+    for f, path in zip(forces, creases):
+        tool = _tool(st.crease_holder, f, st.crease_speed, blade=False)
+        tool[0].note = f"Creasing at force {f}"
+        cmds += tool + _path_cmds(path, 0, 0)
+    cmds += _tool(1, st.force, st.speed, blade=True)
+    if st.depth:
+        cmds.append(Cmd(f"TF{_clamp(st.depth, 1, 10)},1"))
+    cmds[-1].note = "Cutting the strip out"
+    for p in ticks:
+        cmds += _path_cmds(p, 0, 0)
+    cmds += _path_cmds(outline, 0, 0, overcut=0.5)
+    cmds += _end(y + 70)
+    return cmds
+
+
 def job_text(cmds: list[Cmd]) -> str:
     """Readable listing (for dry runs)."""
     names = {"\x1b\x04": "<ESC EOT>  initialize", "\x1b\x05": "<ESC ENQ>  status",

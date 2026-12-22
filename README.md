@@ -475,6 +475,12 @@ and set the depth on the blade.
 Fold lines can be creased with the **embossing tool** (tool holder 2 by default, with the blade in
 holder 1), a **light blade score** (holder 1, depth 1), a **perforation**, or not at all.
 
+**Test Crease…** (Cut page) finds the embossing force without wasting a printed sheet: on a scrap at
+the mat's top-left it embosses five 40 mm fold lines at forces 10, 15, 20, 25 and 30, then the blade
+cuts one to five ticks above them (one tick: force 10) and cuts the strip out. Fold along each line
+and use the lowest force that folds cleanly without cracking the surface. The Cameo may report an
+embossing tool's holder as empty: it has no ID chip, and that doesn't matter.
+
 Command line equivalents:
 
 ```bash
@@ -486,6 +492,7 @@ Command line equivalents:
 ./discdesign.sh cut ~/Music/A --page 1 --mat es --force 30 --depth 8
 ./discdesign.sh cut ~/Music/A --page 1 --dry-run cmds.txt   # just write the commands
 ./discdesign.sh cut ~/Music/A --test-cut
+./discdesign.sh cut ~/Music/A --test-crease                 # or pick the forces: --test-crease 15 20 25
 ```
 
 Give `cut` the same sources and options you exported with, so its page numbers match the PDF.

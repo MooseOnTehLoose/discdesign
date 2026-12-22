@@ -284,40 +284,83 @@ class PreviewCanvas(Gtk.Widget):
         snap.pop()
 
 
+# the selected page and piece, in the system's accent colour
+CSS = """
+scrolledwindow viewswitcher.main-tabs.narrow { margin-top: 0; margin-bottom: 0; }
+viewswitcher.main-tabs button.toggle:checked { background-color: var(--accent-bg-color); color: var(--accent-fg-color); }
+viewswitcher.main-tabs button.toggle:checked:hover {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 90%, var(--accent-fg-color)); }
+viewswitcher.main-tabs button.toggle:checked:active {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 80%, var(--accent-fg-color)); }
+"""
+
+PIECE_ICONS = {
+    "global": "view-grid-symbolic", "booklet_outside": "accessories-dictionary-symbolic",
+    "booklet_inside": "view-dual-symbolic", "card_front": "image-x-generic-symbolic",
+    "card_back": "view-list-symbolic", "standard_tray": "view-list-bullet-symbolic",
+    "tray_back": "image-x-generic-symbolic", "slim": "x-office-document-symbolic",
+    "disc_labels": "view-paged-symbolic", "disc_print": "media-optical-symbolic",
+    # print sheets
+    "inserts": "x-office-document-symbolic", "labels": "view-paged-symbolic", "discs": "media-optical-symbolic"}
+
+
 class PieceBar(Gtk.ScrolledWindow):
-    """A horizontal bar with a button for each piece the preview can show; it scrolls sideways
-    when they don't all fit. changed() is called when the user picks one."""
+    """A button for each piece the preview can show, like the page switcher in the header; it
+    scrolls sideways when they don't all fit. changed() is called when the user picks one."""
 
     def __init__(self, changed):
         super().__init__(vscrollbar_policy=Gtk.PolicyType.NEVER, hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
                          propagate_natural_height=True, propagate_natural_width=True, min_content_width=240,
                          valign=Gtk.Align.CENTER)
-        self.group = Adw.ToggleGroup(hexpand=True, homogeneous=True, can_shrink=False)
-        self.set_child(self.group)
-        self._items: list[tuple[str, str]] = []
+        self._stack = Adw.ViewStack()       # its pages are empty: only the switcher is shown
+        self.switcher = Adw.ViewSwitcher(stack=self._stack, policy=Adw.ViewSwitcherPolicy.WIDE,
+                                         halign=Gtk.Align.CENTER, css_classes=["main-tabs"])
+        self.set_child(self.switcher)
+        self._items: list[tuple[str, str, str]] = []
         self._updating = False
         self._changed = changed
-        self.group.connect("notify::active", self._on_active)
+        self._stack.connect("notify::visible-child-name", self._on_active)
 
-    def set_items(self, items: list[tuple[str, str]], selected: int):
-        """items: (label, tooltip) pairs."""
+    def set_items(self, items: list[tuple[str, str, str]], selected: int):
+        """items: (label, tooltip, icon name)."""
         self._updating = True
         try:
             if items != self._items:
+                for i in range(len(self._items)):
+                    self._stack.remove(self._stack.get_child_by_name(str(i)))
                 self._items = list(items)
-                self.group.remove_all()
-                for label, tip in items:
-                    self.group.add(Adw.Toggle(label=label, tooltip=GLib.markup_escape_text(tip)))
-            self.group.set_active(selected)
+                for i, (label, _, icon) in enumerate(items):
+                    self._stack.add_titled_with_icon(Adw.Bin(), str(i), label, icon)
+                for button, (_, tip, _) in zip(self.buttons(), items):
+                    button.set_tooltip_text(tip)
+                    self._whole_labels(button)
+            self._stack.set_visible_child_name(str(selected))
         finally:
             self._updating = False
         GLib.timeout_add(50, self._reveal)
 
+    def buttons(self) -> list[Gtk.Widget]:
+        out, child = [], self.switcher.get_first_child()
+        while child is not None:
+            out.append(child)
+            child = child.get_next_sibling()
+        return out
+
+    def _whole_labels(self, widget):
+        """Scroll rather than cut names short."""
+        if isinstance(widget, Gtk.Label):
+            widget.set_ellipsize(Pango.EllipsizeMode.NONE)
+        child = widget.get_first_child()
+        while child is not None:
+            self._whole_labels(child)
+            child = child.get_next_sibling()
+
     def get_selected(self) -> int:
-        return self.group.get_active()
+        return int(self._stack.get_visible_child_name() or 0)
 
     def set_selected(self, i: int):
-        self.group.set_active(i)
+        if 0 <= i < len(self._items):
+            self._stack.set_visible_child_name(str(i))
 
     def _on_active(self, *_):
         if not self._updating:
@@ -326,11 +369,9 @@ class PieceBar(Gtk.ScrolledWindow):
 
     def _reveal(self):
         """Scroll the selected piece into view."""
-        child = self.group.get_first_child()
-        while child is not None and not child.get_state_flags() & Gtk.StateFlags.CHECKED:
-            child = child.get_next_sibling()
-        if child is not None:
-            ok, box = child.compute_bounds(self.group)
+        buttons = self.buttons()
+        if self.get_selected() < len(buttons):
+            ok, box = buttons[self.get_selected()].compute_bounds(self.switcher)
             if ok:      # with a little of the next piece, to show there is more
                 x = box.get_x()
                 self.get_hadjustment().clamp_page(x - 24, x + box.get_width() + 24)
@@ -525,17 +566,20 @@ class Window(Adw.ApplicationWindow):
         # Print prints what the preview is showing (see _print_target); the menu has the others
         self.print_btn = Adw.SplitButton(label="Print", action_name="win.print",
                                          dropdown_tooltip="Other Print Jobs and Exports")
-        self.print_btn.add_css_class("suggested-action")
+        self.print_btn.add_css_class("raised")
         header.pack_end(self.print_btn)
 
         self.pages = Adw.ViewStack()
-        self.switcher = Adw.ViewSwitcher(stack=self.pages, policy=Adw.ViewSwitcherPolicy.WIDE)
+        self.switcher = Adw.ViewSwitcher(stack=self.pages, policy=Adw.ViewSwitcherPolicy.WIDE,
+                                         css_classes=["main-tabs"])
+        self.piece_bar = PieceBar(self._piece_picked)
         header.set_title_widget(self.switcher)
         # when space is short: icons over labels in the switcher, then only icons on the left
         for width, icons in ((1640, False), (1260, True)):
             bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(f"max-width: {width}sp"))
-            bp.add_setter(self.switcher, "policy",
-                          GObject.Value(Adw.ViewSwitcherPolicy, Adw.ViewSwitcherPolicy.NARROW))
+            for switcher in (self.switcher, self.piece_bar.switcher):
+                bp.add_setter(switcher, "policy",
+                              GObject.Value(Adw.ViewSwitcherPolicy, Adw.ViewSwitcherPolicy.NARROW))
             for label in self._header_labels if icons else ():
                 bp.add_setter(label, "visible", False)
             self.add_breakpoint(bp)
@@ -557,8 +601,7 @@ class Window(Adw.ApplicationWindow):
         self.side.add_named(self._build_format_panel(), "element")
         self.pages.connect("notify::visible-child-name", lambda *_: self._select(None))
         paned.set_start_child(self.side)
-        # the pieces, across the whole window: what the preview shows and the Style page sets
-        self.piece_bar = PieceBar(self._piece_picked)
+        # the pieces, above both sides: what the preview shows and the Style page sets
         for edge in ("start", "end", "top", "bottom"):
             getattr(self.piece_bar, f"set_margin_{edge}")(8)
         paned.set_end_child(self._build_preview())
@@ -1754,6 +1797,8 @@ class Window(Adw.ApplicationWindow):
         self.cutter_row.add_suffix(find)
         g.add(self.cutter_row)
         g.add(Adw.ButtonRow(title="Test Cut…", start_icon_name="edit-cut-symbolic", action_name="win.test-cut"))
+        g.add(Adw.ButtonRow(title="Test Crease…", start_icon_name="format-justify-fill-symbolic",
+                            action_name="win.test-crease"))
 
         g = Adw.PreferencesGroup(
             title="Blade (Tool 1)",
@@ -1939,6 +1984,19 @@ class Window(Adw.ApplicationWindow):
             "Cuts a 10 mm square with a triangle inside, 10 mm in from the top-left corner of the mat. "
             "Put a scrap of the card stock there and load the mat.",
             build_test_cut(self._settings()), "test cut")
+
+    def test_crease(self):
+        from .cutter import TEST_CREASE_FORCES, build_test_crease
+        st = self._settings()
+        forces = ", ".join(f"{i} tick{'s' if i > 1 else ''} = force {f}" for i, f in enumerate(TEST_CREASE_FORCES, 1))
+        self._confirm_cut(
+            "Crease Test?",
+            f"Creases five fold lines with the embossing tool in holder {st.crease_holder} (speed "
+            f"{st.crease_speed}), one at each force, then the blade cuts the strip out with ticks above "
+            f"each line: {forces}. Put a scrap at least 75 × 65 mm at the top-left of the mat and load it.\n\n"
+            "Fold along each line: the lowest force that folds cleanly, without cracking the surface, is "
+            "the one to use as Crease Force.",
+            build_test_crease(st), "crease test")
 
     def _confirm_cut(self, heading, body, cmds, what):
         dlg = Adw.AlertDialog(heading=heading, body=body)
@@ -2515,7 +2573,8 @@ class Window(Adw.ApplicationWindow):
             want = self._piece_key if cur is None or cur.startswith("job:") else cur
             if want not in keys:
                 want = next((k for k in self.PIECE_INSTEAD.get(want, ()) if k in keys), None)
-        self.piece_bar.set_items([(self._short_label(k, label), label) for k, label in self._pkeys],
+        self.piece_bar.set_items([(self._short_label(k, label), label, PIECE_ICONS.get(
+            k.split(":")[1] if k.startswith("job:") else k, "x-office-document-symbolic")) for k, label in self._pkeys],
                                  keys.index(want) if want in keys else 0)
         if cur not in keys:
             self._reset_zoom()
@@ -3341,6 +3400,7 @@ class Window(Adw.ApplicationWindow):
             ("duplex-test", lambda *_: self.export_duplex_test()),
             ("duplex-test-cards", lambda *_: self.export_duplex_test(cards=True)),
             ("test-cut", lambda *_: self.test_cut()),
+            ("test-crease", lambda *_: self.test_crease()),
             ("export-disc", lambda *_: self.export_disc()),
             ("print-disc", lambda *_: self.print_job("discs")),
             ("print-disc-test", lambda *_: self.print_disc(test=True)),
@@ -4181,6 +4241,10 @@ class App(Adw.Application):
 
     def do_activate(self):
         if self.win is None:
+            css = Gtk.CssProvider()
+            css.load_from_string(CSS)
+            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                      Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
             self.win = Window(self)
             self.win.apply_appearance()
             prefs = AppSettings.load()
