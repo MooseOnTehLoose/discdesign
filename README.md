@@ -473,11 +473,14 @@ new AutoBlade before raising the numbers. For a manual (ratchet) blade, set Auto
 and set the depth on the blade.
 
 Fold lines can be creased with the **embossing tool** (tool holder 2 by default, with the blade in
-holder 1), a **light blade score** (holder 1, depth 1), a **perforation**, or not at all.
+holder 1), a **light blade score** (holder 1, depth 1), a **perforation**, or not at all. The embossing
+tool is for the adhesive mat only: on the electrostatic mat it drags the mat until it loses its grip
+(tested on heavy glossy photo paper), so Disc Design won't use the two together and switches the fold
+lines to the blade score. Crease force stops at 25.
 
 **Test Sheet** (Cut page): *Print…* prints a sheet with registration marks, a test cut (a square
-with a triangle inside) and a strip with fold lines at forces 10, 15, 20, 25 and 30, each printed
-beside its line. Put it on the mat like any print & cut sheet and press *Cut…*: the Cameo finds the
+with a triangle inside) and a strip with fold lines at forces 5, 10, 15, 20 and 25, each printed
+beside its line (crease forces stop at 25: at 30 the embossing tool held the mat so hard the Cameo couldn't move it). Put it on the mat like any print & cut sheet and press *Cut…*: the Cameo finds the
 marks, creases the lines with the current fold setting (the embossing tool by default) and cuts the
 square, the triangle and the strip out. The triangle should lift out cleanly; fold the strip along
 each line and use the lowest force that folds cleanly without cracking the surface.

@@ -57,7 +57,7 @@ LABEL_POSITIONS = [(1, "1 (top)"), (2, "2 (bottom)"), (0, "Both")]
 CUT_MATS = [("sticky", "Adhesive mat"), ("es", "Electrostatic (ES) mat")]
 BURN_SPEEDS = [(0, "Drive's choice"), (4, "4×"), (8, "8×"), (16, "16×"), (24, "24×"), (40, "40×")]
 BURN_GAPS = [(0.0, "No pause (as the files are)"), (2.0, "2-second pause")]
-CREASE_MODES = [("emboss", "Embossing tool"), ("score", "Light blade score"),
+CREASE_MODES = [("emboss", "Embossing tool (adhesive mat)"), ("score", "Light blade score"),
                 ("perforate", "Perforate"), ("off", "Off")]
 IMAGE_SLOTS = [("front", "Front Cover", "Booklet front, slim front, and the disc label if no disc art"),
                ("back", "Back / Tray", "Tray card and slim-case back background"),
@@ -1830,7 +1830,7 @@ class Window(Adw.ApplicationWindow):
                            after=apply_material)
         mrow.set_use_subtitle(True)     # the full name as the subtitle: beside the title it gets cut off
         rows["mat"] = self._combo(g, "Cutting Mat", CUT_MATS, lambda: out().cut_mat,
-                                  lambda v: setattr(out(), "cut_mat", v))
+                                  lambda v: setattr(out(), "cut_mat", v), after=lambda: self._no_emboss_on_es(rows))
         rows["force"] = self._spin(g, "Force", 1, 33, 1, 0, lambda: out().cut_force,
                                    lambda v: setattr(out(), "cut_force", int(v)))
         rows["speed"] = self._spin(g, "Speed", 1, 30, 1, 0, lambda: out().cut_speed,
@@ -1847,14 +1847,15 @@ class Window(Adw.ApplicationWindow):
 
         g = Adw.PreferencesGroup(
             title="Fold Lines",
-            description="Creased before cutting. The embossing tool gives the cleanest fold; a light blade "
-                        "score or a perforation works without it.")
+            description="Creased before cutting. The embossing tool is for the adhesive mat only: on the "
+                        "electrostatic mat it drags the mat loose, so use a light blade score there.")
         page.add(g)
         rows["fold"] = self._combo(g, "Crease With", CREASE_MODES, lambda: out().crease_mode,
-                                   lambda v: setattr(out(), "crease_mode", v))
+                                   lambda v: setattr(out(), "crease_mode", v),
+                                   after=lambda: self._no_emboss_on_es(rows))
         self._spin(g, "Embossing Tool Holder", 1, 2, 1, 0, lambda: out().crease_holder,
                    lambda v: setattr(out(), "crease_holder", int(v)), "Tool 2 keeps the blade in tool 1")
-        rows["fold_force"] = self._spin(g, "Crease Force", 1, 33, 1, 0, lambda: out().crease_force,
+        rows["fold_force"] = self._spin(g, "Crease Force", 1, 25, 1, 0, lambda: out().crease_force,
                                         lambda v: setattr(out(), "crease_force", int(v)))
         self._spin(g, "Crease Speed", 1, 30, 1, 0, lambda: out().crease_speed,
                    lambda v: setattr(out(), "crease_speed", int(v)))
@@ -1954,9 +1955,30 @@ class Window(Adw.ApplicationWindow):
             return False
         threading.Thread(target=work, daemon=True).start()
 
+    def _no_emboss_on_es(self, rows):
+        """The embossing tool isn't used on the ES mat (cutter.check_settings): switch to the score."""
+        o = self.proj.output
+        if o.cut_mat == "es" and o.crease_mode == "emboss":
+            o.crease_mode = "score"
+            rows["fold"].set_selected([k for k, _ in CREASE_MODES].index("score"))
+            self.toast("The embossing tool isn't used on the electrostatic mat: fold lines use a light "
+                       "blade score", timeout=8)
+
+    def _cut_job(self, build):
+        """build() for a cut job, or None with the reason shown."""
+        from .cutter import CutterError
+        try:
+            return build()
+        except CutterError as e:
+            self.toast(str(e), timeout=10)
+            return None
+
     def save_cut_commands(self, sheet):
         from .cutter import build_job, job_text
-        text = job_text(build_job(sheet, self._settings()))
+        cmds = self._cut_job(lambda: build_job(sheet, self._settings()))
+        if cmds is None:
+            return
+        text = job_text(cmds)
         dlg = Gtk.FileDialog(title="Save Cutter Commands", initial_name=f"cut-page-{sheet.page}.txt")
 
         def done(d, res):
@@ -1971,6 +1993,9 @@ class Window(Adw.ApplicationWindow):
 
     def cut_sheet(self, sheet):
         from .cutter import build_job
+        cmds = self._cut_job(lambda: build_job(sheet, self._settings()))
+        if cmds is None:
+            return
         self._confirm_cut(
             f"Cut Page {sheet.page}?",
             f"{sheet.title}: {sheet.summary}.\n\nPut the printed page {sheet.page} face up on the 12×12 in mat, "
@@ -1978,7 +2003,7 @@ class Window(Adw.ApplicationWindow):
             + ("\n\nFold lines are creased with the embossing tool in tool "
                f"{self.proj.output.crease_holder}, so have it fitted." if sheet.creases and
                self.proj.output.crease_mode == "emboss" else ""),
-            build_job(sheet, self._settings()), f"page {sheet.page}")
+            cmds, f"page {sheet.page}")
 
     def print_test_sheet(self):
         """The cut test sheet, to the inserts printer (or through the print dialog)."""
@@ -1999,6 +2024,9 @@ class Window(Adw.ApplicationWindow):
     def cut_test_sheet(self):
         from .cutter import TEST_CREASE_FORCES, build_test_sheet
         st = self._settings()
+        cmds = self._cut_job(lambda: build_test_sheet(st, self.proj.output.paper))
+        if cmds is None:
+            return
         how = {"emboss": f"the embossing tool in holder {st.crease_holder}",
                "score": "a light blade score", "perforate": "perforation"}.get(st.crease_mode)
         folds = (f"creases its fold lines with {how} at forces "
@@ -2008,7 +2036,7 @@ class Window(Adw.ApplicationWindow):
             "Put the printed test sheet on the mat with the black square at the top-left, and load the "
             f"mat. The Cameo finds the registration marks, {folds}cuts the square, the triangle and the "
             "strip out.",
-            build_test_sheet(st, self.proj.output.paper), "test sheet")
+            cmds, "test sheet")
 
     def _confirm_cut(self, heading, body, cmds, what):
         dlg = Adw.AlertDialog(heading=heading, body=body)
@@ -3558,7 +3586,10 @@ class Window(Adw.ApplicationWindow):
         plain = Output().__dict__
         good = {k: v for k, v in source.items() if k in plain and (
             type(v) is type(plain[k]) or (type(plain[k]) is float and type(v) is int))}
-        return Project.from_dict({"output": good}).output
+        out = Project.from_dict({"output": good}).output
+        if out.cut_mat == "es" and out.crease_mode == "emboss":     # see cutter.check_settings
+            out.crease_mode = "score"
+        return out
 
     def _remember_machine(self):
         """The calibration of the printer, cutter and drive, set in this project, goes to new ones too."""
