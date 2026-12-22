@@ -57,7 +57,7 @@ LABEL_POSITIONS = [(1, "1 (top)"), (2, "2 (bottom)"), (0, "Both")]
 CUT_MATS = [("sticky", "Adhesive mat"), ("es", "Electrostatic (ES) mat")]
 BURN_SPEEDS = [(0, "Drive's choice"), (4, "4×"), (8, "8×"), (16, "16×"), (24, "24×"), (40, "40×")]
 BURN_GAPS = [(0.0, "No pause (as the files are)"), (2.0, "2-second pause")]
-CREASE_MODES = [("emboss", "Embossing tool (adhesive mat)"), ("score", "Light blade score"),
+CREASE_MODES = [("emboss", "Embossing tool (needs the embossing mat)"), ("score", "Light blade score"),
                 ("perforate", "Perforate"), ("off", "Off")]
 IMAGE_SLOTS = [("front", "Front Cover", "Booklet front, slim front, and the disc label if no disc art"),
                ("back", "Back / Tray", "Tray card and slim-case back background"),
@@ -1830,7 +1830,7 @@ class Window(Adw.ApplicationWindow):
                            after=apply_material)
         mrow.set_use_subtitle(True)     # the full name as the subtitle: beside the title it gets cut off
         rows["mat"] = self._combo(g, "Cutting Mat", CUT_MATS, lambda: out().cut_mat,
-                                  lambda v: setattr(out(), "cut_mat", v), after=lambda: self._no_emboss_on_es(rows))
+                                  lambda v: setattr(out(), "cut_mat", v), after=lambda: self._no_emboss(rows))
         rows["force"] = self._spin(g, "Force", 1, 33, 1, 0, lambda: out().cut_force,
                                    lambda v: setattr(out(), "cut_force", int(v)))
         rows["speed"] = self._spin(g, "Speed", 1, 30, 1, 0, lambda: out().cut_speed,
@@ -1847,15 +1847,16 @@ class Window(Adw.ApplicationWindow):
 
         g = Adw.PreferencesGroup(
             title="Fold Lines",
-            description="Creased before cutting. The embossing tool is for the adhesive mat only: on the "
-                        "electrostatic mat it drags the mat loose, so use a light blade score there.")
+            description="Creased before cutting, with a light blade score. The embossing tool needs "
+                        "Silhouette's embossing mat, which isn't supported yet: on cutting mats it drags "
+                        "the mat until it skips or locks up.")
         page.add(g)
         rows["fold"] = self._combo(g, "Crease With", CREASE_MODES, lambda: out().crease_mode,
                                    lambda v: setattr(out(), "crease_mode", v),
-                                   after=lambda: self._no_emboss_on_es(rows))
+                                   after=lambda: self._no_emboss(rows))
         self._spin(g, "Embossing Tool Holder", 1, 2, 1, 0, lambda: out().crease_holder,
                    lambda v: setattr(out(), "crease_holder", int(v)), "Tool 2 keeps the blade in tool 1")
-        rows["fold_force"] = self._spin(g, "Crease Force", 1, 25, 1, 0, lambda: out().crease_force,
+        rows["fold_force"] = self._spin(g, "Crease Force", 1, 33, 1, 0, lambda: out().crease_force,
                                         lambda v: setattr(out(), "crease_force", int(v)))
         self._spin(g, "Crease Speed", 1, 30, 1, 0, lambda: out().crease_speed,
                    lambda v: setattr(out(), "crease_speed", int(v)))
@@ -1955,14 +1956,15 @@ class Window(Adw.ApplicationWindow):
             return False
         threading.Thread(target=work, daemon=True).start()
 
-    def _no_emboss_on_es(self, rows):
-        """The embossing tool isn't used on the ES mat (cutter.check_settings): switch to the score."""
+    def _no_emboss(self, rows):
+        """The embossing tool only goes with the embossing mat (cutter.check_settings): else the score."""
+        from .cutter import emboss_allowed
         o = self.proj.output
-        if o.cut_mat == "es" and o.crease_mode == "emboss":
+        if o.crease_mode == "emboss" and not emboss_allowed(o.cut_mat):
             o.crease_mode = "score"
             rows["fold"].set_selected([k for k, _ in CREASE_MODES].index("score"))
-            self.toast("The embossing tool isn't used on the electrostatic mat: fold lines use a light "
-                       "blade score", timeout=8)
+            self.toast("The embossing tool needs the embossing mat, which isn't supported yet: fold lines "
+                       "use a light blade score", timeout=8)
 
     def _cut_job(self, build):
         """build() for a cut job, or None with the reason shown."""
@@ -3587,7 +3589,8 @@ class Window(Adw.ApplicationWindow):
         good = {k: v for k, v in source.items() if k in plain and (
             type(v) is type(plain[k]) or (type(plain[k]) is float and type(v) is int))}
         out = Project.from_dict({"output": good}).output
-        if out.cut_mat == "es" and out.crease_mode == "emboss":     # see cutter.check_settings
+        from .cutter import emboss_allowed
+        if out.crease_mode == "emboss" and not emboss_allowed(out.cut_mat):    # see cutter.check_settings
             out.crease_mode = "score"
         return out
 

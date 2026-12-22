@@ -215,7 +215,7 @@ def main(argv=None):
     ct.add_argument("--crease-force", type=int)
     ct.add_argument("--test-sheet", nargs="*", type=int, metavar="FORCE",
                     help="cut the printed test sheet instead (see --test-sheet-pdf): a test cut and a fold "
-                         "line at each force (default 5 10 15 20 25, at most 25), found by its registration marks")
+                         "line at each force (default 10 15 20 25 30), found by its registration marks")
     ct.add_argument("--test-sheet-pdf", metavar="FILE",
                     help="write the test sheet to print (with --test-sheet's forces) and stop")
 
@@ -640,7 +640,7 @@ def main(argv=None):
             st.search_x, st.search_y = args.search_shift
         if args.offset:
             st.offset_x, st.offset_y = args.offset
-        forces = [f for f in (args.test_sheet or []) if 1 <= f <= 25][:7] or list(TEST_CREASE_FORCES)
+        forces = [f for f in (args.test_sheet or []) if 1 <= f <= 33][:9] or list(TEST_CREASE_FORCES)
         if args.test_sheet_pdf:
             render_test_sheet(args.test_sheet_pdf, o.paper, forces)
             print(f"Wrote {args.test_sheet_pdf}. Print it at actual size, then cut it with --test-sheet "

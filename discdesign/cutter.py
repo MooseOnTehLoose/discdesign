@@ -293,16 +293,24 @@ def _register(sheet: CutSheet, st: CutSettings) -> list[Cmd]:
                 reply=True, timeout=120, note="Finding the registration marks")]
 
 
-EMBOSS_ON_ES = ("The embossing tool isn't used with the electrostatic mat: it drags the mat until it loses "
-                "its grip. Crease with a light blade score instead, or use the adhesive mat.")
+# Mats the embossing tool may be used on: only Silhouette's embossing mat, which isn't
+# supported yet (its mat code is unknown). On heavy glossy photo paper (2026-12-21) the tool
+# stalled the ES mat at force 30 and made it lose its grip at 23; on a light grip adhesive mat
+# it skipped from 21 and locked up at 25. Cutting mats don't give under the tip.
+EMBOSS_MATS: set[str] = set()
+NO_EMBOSS = ("The embossing tool needs Silhouette's embossing mat, which Disc Design doesn't support yet: "
+             "on cutting mats it drags the mat until it skips or locks up. Crease with a light blade "
+             "score instead.")
+
+
+def emboss_allowed(mat: str) -> bool:
+    return mat in EMBOSS_MATS
 
 
 def check_settings(st: CutSettings):
     """Refuse combinations that are known to go wrong on the cutter."""
-    # On the ES mat the embossing tool stalled the mat at force 30 and made it lose its grip
-    # at 23, after which the Cameo couldn't track the sheet (glossy photo paper, 2026-12-21)
-    if st.mat == "es" and st.crease_mode == "emboss":
-        raise CutterError(EMBOSS_ON_ES)
+    if st.crease_mode == "emboss" and not emboss_allowed(st.mat):
+        raise CutterError(NO_EMBOSS)
 
 
 def build_job(sheet: CutSheet, st: CutSettings) -> list[Cmd]:
@@ -357,10 +365,10 @@ def build_job(sheet: CutSheet, st: CutSettings) -> list[Cmd]:
 # Every test is a printed sheet with registration marks: the Cameo finds them on the paper
 # before anything touches it, so no cut lands off the paper (a test sent to a fixed place on
 # the mat, without marks, cut into the ES mat on 2026-12-21).
-# Fold lines never get more than this: at 30 the embossing tool pressed so hard the Cameo 5
-# couldn't move the mat, and it never got to the cuts (glossy photo paper, ES mat, 2026-12-21)
-CREASE_MAX_FORCE = 25
-TEST_CREASE_FORCES = (5, 10, 15, 20, 25)
+# The embossing tool is refused on every cutting mat (check_settings), so the whole force range
+# is allowed for what remains
+CREASE_MAX_FORCE = 33
+TEST_CREASE_FORCES = (10, 15, 20, 25, 30)
 
 
 def test_sheet(paper: str = "letter", forces=TEST_CREASE_FORCES) -> CutSheet:
@@ -368,12 +376,14 @@ def test_sheet(paper: str = "letter", forces=TEST_CREASE_FORCES) -> CutSheet:
     force, laid out inside the registration marks."""
     from .render import PAPER
     W, H = PAPER.get(paper, PAPER["letter"])
-    forces = [min(int(f), CREASE_MAX_FORCE) for f in forces][:7]
+    forces = [min(int(f), CREASE_MAX_FORCE) for f in forces][:9]
     sh = CutSheet(0, "Test sheet", W, H)
     x, y = 30.0, 40.0
     sh.cuts.append([(x + 5, y + 15), (x + 10, y + 5), (x + 15, y + 15), (x + 5, y + 15)])   # the triangle first
     sh.cuts.append([(x, y), (x + 20, y), (x + 20, y + 20), (x, y + 20), (x, y)])
-    sx, sy, gap, tall = 70.0, 40.0, 18.0, 80.0
+    sx, sy, tall = 70.0, 40.0, 80.0
+    # 18 mm apart, closer when there are many, so the strip ends 25 mm in from the right edge
+    gap = min(18.0, (W - 25 - sx - 18) / max(1, len(forces) - 1))
     w = 2 * 9 + gap * (len(forces) - 1)
     sh.cuts.append([(sx, sy), (sx + w, sy), (sx + w, sy + tall), (sx, sy + tall), (sx, sy)])
     for k, f in enumerate(forces):
