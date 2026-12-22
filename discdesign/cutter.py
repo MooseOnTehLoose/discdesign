@@ -107,6 +107,7 @@ class CutSheet:
     cuts: list[list[tuple[float, float]]] = field(default_factory=list)     # mm, y down
     creases: list[list[tuple[float, float]]] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+    crease_forces: list[int] = field(default_factory=list)  # per fold line (test sheet); else the setting
 
     @property
     def summary(self) -> str:
@@ -281,29 +282,60 @@ def _end(below_mm: float, unload: bool = True) -> list[Cmd]:
     return cmds
 
 
-def build_job(sheet: CutSheet, st: CutSettings) -> list[Cmd]:
-    """Commands to register on *sheet*'s marks, crease its folds and cut it out."""
+def _register(sheet: CutSheet, st: CutSettings) -> list[Cmd]:
+    """Find the sheet's registration marks: from here on the origin is the top-left mark."""
     w, h = sheet.w - 2 * REG_INSET, sheet.h - 2 * REG_INSET
-    _, (sx, sy), (ex, ey) = MATS.get(st.mat, MATS["sticky"])
+    _, (sx, sy), _ = MATS.get(st.mat, MATS["sticky"])
     sx, sy = sx + st.search_x, sy + st.search_y
+    return [Cmd("TB99"), Cmd("TB52,2"), Cmd(f"TB51,{_su(REG_ARM)}"), Cmd(f"TB53,{_su(REG_STROKE)}"),
+            Cmd("TB55,1"),
+            Cmd(f"TB123,{_su(h)},{_su(w)},{max(0, _su(REG_INSET - REG_SEARCH_Y + sy))},{max(0, _su(REG_INSET - REG_SEARCH_X + sx))}",
+                reply=True, timeout=120, note="Finding the registration marks")]
+
+
+EMBOSS_ON_ES = ("The embossing tool isn't used with the electrostatic mat: it drags the mat until it loses "
+                "its grip. Crease with a light blade score instead, or use the adhesive mat.")
+
+
+def check_settings(st: CutSettings):
+    """Refuse combinations that are known to go wrong on the cutter."""
+    # On the ES mat the embossing tool stalled the mat at force 30 and made it lose its grip
+    # at 23, after which the Cameo couldn't track the sheet (glossy photo paper, 2026-12-21)
+    if st.mat == "es" and st.crease_mode == "emboss":
+        raise CutterError(EMBOSS_ON_ES)
+
+
+def build_job(sheet: CutSheet, st: CutSettings) -> list[Cmd]:
+    """Commands to register on *sheet*'s marks, crease its folds and cut it out. The embossing
+    tool is selected once; only its force changes between fold lines."""
+    if sheet.creases:
+        check_settings(st)
+    _, _, (ex, ey) = MATS.get(st.mat, MATS["sticky"])
     ox, oy = REG_INSET + ex - st.offset_x, REG_INSET + ey - st.offset_y
     cmds = _start(st.mat)
     cmds += _tool(1, st.force, st.speed, blade=True)
-    cmds += [Cmd("TB99"), Cmd("TB52,2"), Cmd(f"TB51,{_su(REG_ARM)}"), Cmd(f"TB53,{_su(REG_STROKE)}"),
-             Cmd("TB55,1"),
-             Cmd(f"TB123,{_su(h)},{_su(w)},{max(0, _su(REG_INSET - REG_SEARCH_Y + sy))},{max(0, _su(REG_INSET - REG_SEARCH_X + sx))}",
-                 reply=True, timeout=120, note="Finding the registration marks")]
+    cmds += _register(sheet, st)
     creases = sheet.creases if st.crease_mode != "off" else []
+    forces = [_clamp(sheet.crease_forces[i] if i < len(sheet.crease_forces) else st.crease_force,
+                     1, CREASE_MAX_FORCE) for i in range(len(creases))]
+    several = len(set(forces)) > 1
     if creases and st.crease_mode == "emboss":
-        tool = _tool(st.crease_holder, st.crease_force, st.crease_speed, blade=False)
-        tool[0].note = "Creasing fold lines"
+        last = forces[0]
+        tool = _tool(st.crease_holder, last, st.crease_speed, blade=False)
+        tool[0].note = "Creasing fold lines" + (f" at force {last}" if several else "")
         cmds += tool
-        for p in creases:
+        for p, f in zip(creases, forces):
+            if f != last:
+                last = f
+                cmds.append(Cmd(f"FX{f},{st.crease_holder}", note=f"Creasing fold lines at force {f}"))
             cmds += _path_cmds(p, ox, oy)
     elif creases and st.crease_mode == "score":
-        cmds += _tool(1, st.crease_force, st.crease_speed, blade=True)
-        cmds.append(Cmd("TF1,1", note="Scoring fold lines"))
-        for p in creases:
+        last = None
+        for p, f in zip(creases, forces):
+            if f != last:
+                last = f
+                cmds += _tool(1, f, st.crease_speed, blade=True)
+                cmds.append(Cmd("TF1,1", note="Scoring fold lines" + (f" at force {f}" if several else "")))
             cmds += _path_cmds(p, ox, oy)
     elif creases and st.crease_mode == "perforate":
         cmds.append(Cmd("J1", note="Perforating fold lines"))
@@ -317,23 +349,107 @@ def build_job(sheet: CutSheet, st: CutSettings) -> list[Cmd]:
     for _ in range(max(1, st.passes)):
         for p in sheet.cuts:
             cmds += _path_cmds(p, ox, oy, overcut=CUT_LEAD)
-    cmds += _end(h + 10)
+    cmds += _end(sheet.h - 2 * REG_INSET + 10)
     return cmds
 
 
-def build_test_cut(st: CutSettings, x: float = 10.0, y: float = 10.0) -> list[Cmd]:
-    """Silhouette-style test cut, no registration: a 10 mm square with a
-    triangle inside, at (x, y) mm from the mat's top-left corner. Peel the
-    triangle: it should come away cleanly while the backing stays uncut."""
-    sq = [(x, y), (x + 10, y), (x + 10, y + 10), (x, y + 10), (x, y)]
-    tri = [(x + 2.5, y + 7.5), (x + 5, y + 2.5), (x + 7.5, y + 7.5), (x + 2.5, y + 7.5)]
-    cmds = _start(st.mat) + _tool(1, st.force, st.speed, blade=True)
-    if st.depth:
-        cmds.append(Cmd(f"TF{_clamp(st.depth, 1, 10)},1"))
-    cmds[-1].note = "Test cut"
-    cmds += _path_cmds(tri, 0, 0, overcut=0.5) + _path_cmds(sq, 0, 0, overcut=0.5)
-    cmds += _end(y + 25)
-    return cmds
+# ------------------------------------------------------------------ test sheet
+# Every test is a printed sheet with registration marks: the Cameo finds them on the paper
+# before anything touches it, so no cut lands off the paper (a test sent to a fixed place on
+# the mat, without marks, cut into the ES mat on 2026-12-21).
+# Fold lines never get more than this: at 30 the embossing tool pressed so hard the Cameo 5
+# couldn't move the mat, and it never got to the cuts (glossy photo paper, ES mat, 2026-12-21)
+CREASE_MAX_FORCE = 25
+TEST_CREASE_FORCES = (5, 10, 15, 20, 25)
+
+
+def test_sheet(paper: str = "letter", forces=TEST_CREASE_FORCES) -> CutSheet:
+    """A test cut (a square with a triangle inside) and a strip with a fold line for each
+    force, laid out inside the registration marks."""
+    from .render import PAPER
+    W, H = PAPER.get(paper, PAPER["letter"])
+    forces = [min(int(f), CREASE_MAX_FORCE) for f in forces][:7]
+    sh = CutSheet(0, "Test sheet", W, H)
+    x, y = 30.0, 40.0
+    sh.cuts.append([(x + 5, y + 15), (x + 10, y + 5), (x + 15, y + 15), (x + 5, y + 15)])   # the triangle first
+    sh.cuts.append([(x, y), (x + 20, y), (x + 20, y + 20), (x, y + 20), (x, y)])
+    sx, sy, gap, tall = 70.0, 40.0, 18.0, 80.0
+    w = 2 * 9 + gap * (len(forces) - 1)
+    sh.cuts.append([(sx, sy), (sx + w, sy), (sx + w, sy + tall), (sx, sy + tall), (sx, sy)])
+    for k, f in enumerate(forces):
+        cx = sx + 9 + gap * k
+        sh.creases.append([(cx, sy + 2), (cx, sy + tall - 2)])
+        sh.crease_forces.append(f)
+    return sh
+
+
+def render_test_sheet(out, paper: str = "letter", forces=TEST_CREASE_FORCES, pages: list | None = None):
+    """The test sheet as a one-page PDF: marks, light guides where it will cut and crease,
+    each fold line's force, and what to do."""
+    from reportlab.lib.colors import Color
+    from reportlab.pdfgen import canvas
+    sh = test_sheet(paper, forces)
+    W, H = sh.w, sh.h
+    c = canvas.Canvas(out, pagesize=(W * mm, H * mm))
+    c.setTitle("Disc Design cut test sheet")
+    draw_regmarks(c, W, H)
+    Y = lambda v: (H - v) * mm  # noqa: E731  (the sheet's y runs down)
+    c.setStrokeColor(Color(.6, .6, .6))
+    c.setLineWidth(.2 * mm)
+    for path in sh.cuts:
+        p = c.beginPath()
+        p.moveTo(path[0][0] * mm, Y(path[0][1]))
+        for px, py in path[1:]:
+            p.lineTo(px * mm, Y(py))
+        c.drawPath(p, stroke=1, fill=0)
+    c.setDash(1.5 * mm, 1.5 * mm)
+    for path in sh.creases:
+        c.line(path[0][0] * mm, Y(path[0][1]), path[1][0] * mm, Y(path[1][1]))
+    c.setDash()
+    c.setFillColor(black)
+    c.setFont("Helvetica-Bold", 9)
+    for path, f in zip(sh.creases, sh.crease_forces):
+        c.drawString((path[0][0] + 1.5) * mm, Y(path[0][1] + 6), str(f))
+    sq = sh.cuts[1]
+    c.setFont("Helvetica", 7)
+    c.drawString(sq[0][0] * mm, Y(sq[2][1] + 5), "Test cut")
+    strip = sh.cuts[2]
+    c.drawString(strip[0][0] * mm, Y(strip[2][1] + 5), "Fold lines: the number is the force")
+    c.setFont("Helvetica-Bold", 11)
+    top = strip[2][1] + 22
+    c.drawString(30 * mm, Y(top), "Cut test sheet")
+    c.setFont("Helvetica", 9)
+    lines = [
+        "1. Put this sheet on the cutting mat with the black square at the top-left, as for any print & cut sheet.",
+        "2. Load the mat and press Cut next to Test Sheet (Cut page). The Cameo finds the marks before it cuts.",
+        "3. The triangle should lift out of the square cleanly, with the mat unmarked.",
+        "4. Fold the strip along each line. The lowest force that folds cleanly, without cracking the surface,",
+        "    is the one to use as Crease Force.",
+        "",
+        "Tool: ______________________    Force that worked: ________",
+    ]
+    for k, line in enumerate(lines):
+        c.drawString(30 * mm, Y(top + 7 + 5 * k), line)
+    c.showPage()
+    c.save()
+    if pages is not None:
+        pages[:] = [{"label": "Cut test sheet", "side": "single", "flip": False}]
+    return sh
+
+
+def build_test_sheet(st: CutSettings, paper: str = "letter", forces=TEST_CREASE_FORCES) -> list[Cmd]:
+    """The test sheet's cut job: registration on its marks, then the fold lines, then the cuts."""
+    return build_job(test_sheet(paper, forces), st)
+
+
+def unregistered(cmds: list[Cmd]) -> bool:
+    """Whether the job would move a tool on the mat before finding registration marks."""
+    for c in cmds:
+        if c.text.startswith("TB123"):
+            return False
+        if c.text[:1] in ("M", "D") and c.text[1:2].isdigit():
+            return True
+    return any(c.text[:1] in ("M", "D") and c.text[1:2].isdigit() for c in cmds)
 
 
 def job_text(cmds: list[Cmd]) -> str:
@@ -359,6 +475,43 @@ TOOL_TYPES = {0: "empty", 1: "ratchet blade", 2: "AutoBlade", 3: "deep-cut blade
 
 class CutterError(Exception):
     pass
+
+
+class Motion:
+    """When the moves sent so far should be done, from their length and speed. Slow on
+    purpose: speed n is taken as n/2 cm/s (measured on a Cameo 5: speed 3 drew 76 mm in
+    about 3.3 s, 2.3 cm/s), plus a second for each tool change and 10 s for homing."""
+
+    def __init__(self):
+        self.until = time.monotonic()
+        self.speed = 5.0
+        self.pos = (0.0, 0.0)
+
+    def synced(self):
+        self.until = time.monotonic()
+
+    def add(self, text: str):
+        now = max(self.until, time.monotonic())
+        if text[:1] == "!" and text[1:2].isdigit():
+            self.speed = max(1.0, float(text[1:].split(",")[0]))
+        elif text[:1] == "J" or text == "H":
+            now += 1.0 if text != "H" else 10.0
+            if text == "H":
+                self.pos = (0.0, 0.0)
+        elif text[:1] in ("M", "D") and text[1:2].isdigit():
+            y, x = (int(v) / SU for v in text[1:].split(",")[:2])
+            d = ((x - self.pos[0]) ** 2 + (y - self.pos[1]) ** 2) ** 0.5
+            self.pos = (x, y)
+            now += d / (self.speed * 5.0) if text[0] == "D" else d / 100.0
+        else:
+            return
+        self.until = now
+
+    def wait(self, cancel=None):
+        while time.monotonic() < self.until:
+            if cancel and cancel.is_set():
+                raise CutterError("Cancelled")
+            time.sleep(min(0.25, self.until - time.monotonic()))
 
 
 class _Loop:
@@ -531,14 +684,21 @@ class Cameo:
             return raw or "unknown"
         return ", ".join(f"Tool {i}: {TOOL_TYPES.get(c, f'type {c}')}" for i, c in enumerate(codes, 1))
 
-    def wait_ready(self, timeout=300.0, cancel=None, unloading=False):
+    def wait_ready(self, timeout=300.0, cancel=None, unloading=False, steady=0.0):
+        """Until the cutter says ready (for *steady* seconds running, if given)."""
         end = time.monotonic() + timeout
+        since = None
         while time.monotonic() < end:
             if cancel and cancel.is_set():
                 raise CutterError("Cancelled")
             s = self.status()
             if s == "ready":
-                return
+                since = since or time.monotonic()
+                if time.monotonic() - since >= steady:
+                    return
+                time.sleep(0.25)
+                continue
+            since = None
             if s == "unloaded":
                 if unloading:
                     return
@@ -549,10 +709,17 @@ class Cameo:
     # -- jobs
     def run(self, cmds: list[Cmd], progress=None, cancel=None):
         """Send a job. progress(fraction, message); cancel: threading.Event."""
+        if unregistered(cmds):
+            raise CutterError("Not sent: every job must find the registration marks on the paper before it "
+                              "cuts, and this one doesn't")
         total = sum(len(c.encode()) for c in cmds) or 1
         sent = 0
         batch = bytearray()
         unloading = False
+        # The Cameo can say "ready" with moves still queued, and it unloads the moment AH
+        # arrives: sent early, it pushed the mat out mid-job and cut the air (2026-12-21). So
+        # before unloading wait out an estimate of the queued moves, then a steady "ready".
+        clock = Motion()
 
         def flush():
             nonlocal sent
@@ -570,15 +737,26 @@ class Cameo:
                 flush()
                 progress(sent / total, c.note)
             if c.unload:
-                flush()
+                # the moves before it carry the mat forward, and can take it out by themselves:
+                # from here on unloaded is fine
                 unloading = True
+                flush()
+                clock.wait(cancel)
+                self.wait_ready(cancel=cancel, steady=2.0, unloading=True)
             data = c.encode()
             if c.reply:
                 flush()
+                if c.text.startswith("TB123"):
+                    # search from home: the Cameo says ready before homing is over, and a search
+                    # started early looked in the wrong place (2026-12-21)
+                    clock.wait(cancel)
+                    self.wait_ready(cancel=cancel, steady=1.0)
                 self._buf.clear()
                 self.write(data)
                 sent += len(data)
                 r = self.read(c.timeout)
+                if c.text.startswith("TB123"):
+                    clock.synced()      # the search's answer comes once it is over (queries answer at once)
                 self.log(f"{c.text.encode('unicode_escape').decode()} -> {r!r}")
                 if c.text.startswith("TB123") and not r:
                     raise CutterError("The cutter didn't finish searching for the registration "
@@ -597,6 +775,7 @@ class Cameo:
                 sent += len(data)
                 time.sleep(0.2)
                 continue
+            clock.add(c.text)
             if len(batch) + len(data) > 1024:
                 flush()
                 if progress:

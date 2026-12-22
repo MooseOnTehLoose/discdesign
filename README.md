@@ -4,7 +4,7 @@ Design and print everything for a burned audio CD:
 
 | Piece | Size | Notes |
 |---|---|---|
-| Standard jewel case front: **folded booklet** | 240 × 120 mm, 2 sides | outside: back + front cover; inside: track list + credits/notes |
+| Standard jewel case front: **folded booklet** | 240 × 120 mm, 2 sides | outside: back + front cover; inside: track list (one full-width column, going on to the right page when long) + credits/notes |
 | Standard jewel case front: **single card** | 120 × 120 mm, 1 or 2 sides | instead of the booklet; optional track list on the back (seen inside the lid when the case is open) |
 | Standard jewel case **tray card** | 151 × 118 mm | 138 mm back + two 6.5 mm spines with text |
 | **Slim** jewel case insert | 240 × 120 mm | back panel (shows through the tray) + front, fold in half |
@@ -13,11 +13,43 @@ Design and print everything for a burned audio CD:
 
 All print-ready PDF output, with 3 mm bleed, crop marks and fold marks.
 
-**Two albums at once.** Load a second album (the *Album 1 | Album 2* switch in the GUI, or a
-second source on the command line) and they print together: both single front cards (and
-their backs) share one Letter/A4 sheet, and both disc labels share one Avery 8692 sheet.
-Booklets, tray cards and slim inserts are laid out one after another in the same PDF. Both
-albums use the same print settings.
+**Two albums at once** (command line only). Give `discdesign render` a second source and they
+print together: both single front cards (and their backs) share one Letter/A4 sheet, and both
+disc labels share one Avery 8692 sheet. Booklets, tray cards and slim inserts are laid out one
+after another in the same PDF. Both albums use the first one's print settings.
+
+## New Project
+
+**New Project** (Ctrl+N, or drop an album folder on the window) sets up a CD in three steps:
+
+1. **Import Album**: choose the folder; the track list, credits and cover art are read from it (see
+   below). Correct the title, artist or year, and optionally look up credits and a biography online.
+2. **Jewel Case**: *Regular* (clear tray), *Black* (black tray) or *Slim*. Regular and black cases
+   take a folded booklet or a front card, plus the tray card; only a clear tray shows the tray card's
+   inside, so only Regular offers to print it. A slim case gets the slim insert.
+3. **Disc**: a plain CD-R with an Avery 8692 label, or a Verbatim matte or CMC glossy printable disc
+   (sets the printable area and tone correction).
+
+The bar at the bottom goes back and forwards, or straight to a step.
+
+The preview then lists only the pieces that fit. Change the choices later on the Style page (*Jewel
+Case*, *Disc Type*). Projects saved before this, and blank ones, list every piece until you choose.
+
+**Open**, **Close** and **Save** (its arrow has *Save As…*), next to New Project, are for project files.
+
+## Preferences
+
+Main menu → *Preferences* (Ctrl+,) has the settings that aren't part of one project:
+
+- **General**: light or dark, reopening the last project, the music folder, arrow key steps.
+- **Keyboard Shortcuts**: click one and press the new keys (Backspace for none).
+- **New Projects** and **New Project Style**: the case, disc and look new projects start with.
+- **Printing**, **Disc Labels**, **Printable Discs**, **Cutting**, **Burning**: printers, paper, marks,
+  alignment, cutter and burning settings. These are for new projects, and a change is also applied
+  to the open project. Until you change one, new projects copy the open project's settings.
+- **Online Lookup**: biography sources and keys.
+
+Alignment offsets belong to your printer or cutter, so new projects always get the last ones you set.
 
 ## Folder analysis
 
@@ -43,11 +75,15 @@ Point it at an album folder and it fills everything in:
 
 Track titles in any script print correctly: DejaVu/Liberation/Noto are used when installed, with
 automatic fallback to a CJK font (Droid Sans Fallback, MS Gothic …) for characters they lack.
+Besides the generic Sans, Serif and Mono, every TrueType font family installed on the system
+(as `fc-list` finds it) can be chosen, for the album or for one element; type in the open font
+list to search it. PDFs can only embed TrueType outlines, so CFF-based OpenType fonts are not
+offered, and a font that refuses embedding prints in Sans.
 
 ## Tray card inside (clear jewel cases)
 
 In a clear jewel case the back of the tray card sits right under the disc and shows through
-the tray. Turn on **Print Tray Card Inside** (Style page, Standard Case) to print art there:
+the tray. Turn on **Print Tray Card Inside** (New Project, or Style → Global → Case) to print art there:
 the *Tray Card Inside* image (Artwork page), else the booklet inside image, else the front
 cover, over the whole card; with no art at all, the album's title in the middle. Its parts can
 be moved, formatted or hidden like any other. It prints on the back of the tray card's sheet,
@@ -62,7 +98,9 @@ printer (Print page; the choice is kept for this computer, not in the project):
 - **Inserts**: the standard case front (booklet or single card, Style page), tray card and
   slim insert, on photo paper or card stock. The slim insert is off by default, and turning
   it on turns off the standard case pieces (and back): a case takes one or the other.
-- **Disc labels**: Avery 8692 sheets.
+- **Disc labels**: Avery 8692 sheets. *Label Position* prints one label, at 1 (top) or 2 (bottom), so
+  a half-used sheet can go through again for the next CD; *Both* prints the same label twice.
+  With several discs, they fill the sheets starting from that position.
 - **Printable discs**: the disc tray (120 × 120 mm, media "Disc", high quality).
 
 Each job's **Print** button sends it straight to its printer through CUPS (no dialog; "Ask
@@ -75,7 +113,10 @@ sheets with track-list backs on the long edge, and one-sided sheets as a separat
 one-sided job, so nothing lands on the back of something else. Other printers get *Two-Sided
 by Hand* (print side 1, reload, print side 2) with its test sheets.
 
-On the **Print** page the preview lists every sheet of every job as it prints (marks
+The bar across the top has **Global** and a button for each piece (booklet outside, booklet inside,
+tray card, disc ...). *Global* shows every piece at once (click one to go to it), and the **Style** page
+then has what they share: text, colours, track lengths, case and saved designs. With a piece chosen, the
+Style page has only that piece's own settings. On the **Print** page it has every sheet of every job as it prints (marks
 included); on the **Cut** page it shows the insert sheets with the cut (magenta) and fold
 (blue) lines; click a sheet in the Cut list to show it. Front cards, tray cards and slim
 inserts share a sheet when they fit: with registration marks a front card and a tray card fit
@@ -86,27 +127,46 @@ saved before keep their setting.
 
 Click any text or part of the design in the preview (a title, the track list, the
 biography, the QR code, the spine text, the disc's title or accent ring ...) to select it:
-a panel beside the preview shows its options:
+its options replace the page on the left (**Return To Design** or Esc goes back):
 
 - **Show**: hidden elements are left out of the print; the preview marks where they
   were with a red dashed box, so they can still be clicked and shown again.
-- **Size**, **Font**, **Own Colour**, **Outline** (none, outline or box), its colour and
-  **Box Corners** (rounded or square): each overrides the album's setting (Style → Text)
-  for this element only.
+- **Size**, **Font**, **Own Colour**, **Text Effect**, its colour and **Box Corners** (rounded
+  or square): each overrides the album's setting (Style → Global → Text) for this element only.
+  Text effects: *Outline* and *Box* go round each line; *Frosted box* (the art blurred in a box
+  tinted with the effect colour), *Blur behind* (the art blurred, fading out at the edges) and
+  *Soft shade* (a soft-edged scrim of the effect colour) cover the whole element at once.
+  *Effect Strength* (Style → Global → Text, 50% by default, or per element) sets how strong those three are:
+  drag the slider or type a percentage in the box beside it.
 - **Position**: drag the element, use the arrow keys (0.5 mm; Shift: 5 mm), or type the
   distance in mm. **Reset This Element** puts it back.
 
+**Track lists** are laid out per piece (Style page, *Track List*): number of columns, largest text size,
+line spacing, position and track numbers. Text shrinks until every track fits, and in columns you
+choose, long titles take a second line. *Track Details* (credits and samples under each track) is on in
+the booklet and off on the tray card, which has less room; if they don't all fit there they are shortened.
+
+Curved disc text can be moved in and out with *Distance from Edge* (Style page, with a disc chosen).
+
+**Bar Behind Title** (Style → Booklet outside → Front Cover, off by default) puts a solid bar across the whole front cover
+behind the title and artist, instead of the art's fade to dark. *Bar Colour* starts as the
+background colour. The disc has a *Bar Behind Text* of its own (Style → Disc), black to start
+with: across the disc for straight text (*Curved Text* off), which sits near the top, or a ring
+behind curved text, in a top and a bottom part that each go 0 to 180 degrees round (both at 180:
+a full circle). *Bar Width* sets how wide it is, and *End Radius* rounds
+the ends of the ring's parts (0: square; half the bar width: fully round). The bar is an element too: click it to raise it, resize its height or hide it.
+
 Scroll over the preview to zoom in (up to 8×, around the mouse; the preview re-renders
 sharper as you go). Drag empty space, or drag with the middle button, to pan; Ctrl+0, a
-double-click on empty space or the zoom button above the preview shows the whole piece
+double-click on empty space or the zoom button in the preview's corner shows the whole piece
 again.
 
 Each element is separate per piece: the booklet's track list and the tray card's are
 changed independently. Changes are saved with the project.
 
-**Designs** (Style page): *Save Design As…* stores the whole look (colours, font, the
+**Designs** (Style → Global): *Save Design As…* stores the whole look (colours, font, the
 Style settings and every element change) under a name; *Apply* uses a saved design on
-the open album; *New Albums Start With* picks one for every album you open from a folder;
+the open album; *New Albums Start With* picks one for every new project;
 *Reset* clears the element changes, and *Reset Design to Default* everything. Designs
 are kept in `$XDG_CONFIG_HOME/discdesign/designs/` (Flatpak:
 `~/.var/app/io.github.MooseOnTehLoose.discdesign/config/discdesign/designs/`).
@@ -140,9 +200,9 @@ are kept in `$XDG_CONFIG_HOME/discdesign/designs/` (Flatpak:
   each sample keeps its WhoSampled page (so pasting again never adds it twice), and a page for a
   different artist is flagged. "Was sampled in" lists are ignored. *Add Samples* fills the
   tracks' Samples fields and sets *Samples Page* (Album page) to the album's WhoSampled page,
-  which prints as a **QR code** on the booklet's outside back (Style → Samples QR Code; clear
+  which prints as a **QR code** on the booklet's outside back (Style → Booklet outside → Contents → Samples QR Code; clear
   the address for none). A second QR code, **Bandcamp**, goes beside it when Album →
-  *Bandcamp Page* has an address (Style → Bandcamp QR Code); *Look Up Online* fills that in
+  *Bandcamp Page* has an address (Style → Booklet outside → Contents → Bandcamp QR Code); *Look Up Online* fills that in
   from MusicBrainz: the album's Bandcamp page, else the artist's. Plain text without links works too, minus the links and the QR code. The search button on each track searches WhoSampled for that track;
   type what it lists into the track's Samples field. Without the GUI:
   `discdesign samples album.json copied-page.txt`; to keep the links, save the clipboard's HTML
@@ -178,12 +238,13 @@ most once a second, so a sample-heavy album can take a minute or two. Set
 
 `render` options: `--pieces standard_front standard_tray disc_labels` (or `slim`), `--paper letter|a4`,
 `--single-front`, `--single-back` (track list on the card's back), `--no-crop-marks`,
-`--rotate-inside`, `--rotate-card-backs`, `--label-offset X Y`, `--outlines`. With two sources,
+`--rotate-inside`, `--rotate-card-backs`, `--label-offset X Y`, `--label-position 1|2|both`, `--outlines`. With two sources,
 the first album's saved print settings apply to both.
 
-`disc` options: `--outer MM` (printable diameter, default 118), `--inner MM` (unprinted hub,
-default 41; about 22 for hub-printable discs), `--offset X Y` (tray alignment, + = right/down),
-`--copies N`, `--tone PCT` (tone correction, default 100; 0 = off), `--lp-option NAME=VALUE`, `--test`.
+`disc` options: `--disc-type cmc-watershield|verbatim-matte` (a disc template: sets the next
+three), `--outer MM` (printable diameter, default 117.5), `--inner MM` (unprinted hub, default 24
+for hub-printable discs; about 41 for others), `--offset X Y` (tray alignment, + = right/down),
+`--copies N`, `--media matte|glossy`, `--tone PCT` (tone correction, default 100; 0 = off), `--lp-option NAME=VALUE`, `--test`.
 
 The GUI (GTK 4 + libadwaita) has pages for album info/credits/notes, tracks (edit, reorder,
 add discs), artwork, style (themes, colours, fonts, darkening of art behind text) and print
@@ -193,7 +254,7 @@ WebDAV) work. You can also drag an album folder onto the window, or an image ont
 artwork row.
 
 Requires Python 3.10+, `reportlab`, `mutagen`, `Pillow`, `pypdfium2` (preview), and for the GUI
-GTK 4.10+, libadwaita 1.6+ and PyGObject. Those come from your distribution (e.g.
+GTK 4.10+, libadwaita 1.7+ and PyGObject. Those come from your distribution (e.g.
 `python3-gi gir1.2-gtk-4.0 gir1.2-adw-1`); create the virtualenv with
 `--system-site-packages` so it can see them, as `discdesign.sh` does.
 
@@ -206,13 +267,27 @@ discdesign renders each disc's label art clipped to the printable ring, centred 
 sends it with `PageSize=120x120mm InputSlot=Disc MediaType=Disc cupsPrintQuality=High`
 (at Normal quality the TS702a prints discs much lighter and flatter).
 
-Even at High quality a disc prints lighter and flatter than paper: the coating's darkest black
-is only about 27% of the way down from white, and midtones drift toward it. *Tone Correction*
-(Print page, or `--tone`) pre-compensates using the TS702a's measured response (per colour
-channel, `DISC_RESPONSE` in `render.py`). Values above the midtones are aimed at exactly, and
+Even at High quality a matte disc prints lighter and flatter than paper: the coating's darkest
+black is only about 27% of the way down from white, and midtones drift toward it. *Tone Correction*
+(Print page, or `--tone`) pre-compensates using the TS702a's response measured on Verbatim matte
+discs (per colour channel, `DISC_RESPONSES` in `render.py`). Glossy discs go the other way: on a CMC
+WaterShield the midtones print about 10-15% darker than the design, so the glossy correction
+lightens them. *Disc Surface* (or `--media`) picks which correction is used and is Glossy by
+default; set it to Matte for Verbatim-style matte discs. `--tone 0` sends the design unchanged.
+
+*Disc* (Print page, or `--disc-type`) picks a template for a known disc, setting the printable
+and hub diameters and the surface together; changing any of them by hand shows Custom. Each was
+measured from a 600 dpi scan of a blank disc, keeping about 0.25 mm clear of the coating's edges:
+
+| Template | Disc | White coating | Printed area | Surface |
+|---|---|---|---|---|
+| CMC Pro WaterShield CD-R (TCDR-WPP-SB-WS1), the default | 119.7 mm | to ≈118.0 mm, hub-printable down to ≈23.5 mm | 117.5 / 24 mm | glossy |
+| Verbatim 95252 white matte inkjet | 119.9 mm | to 118.5 mm, hub not printable | 118 / 41 mm | matte |
+ Values above the midtones are aimed at exactly, and
 the shadows ease down to the coating's limit so they keep their detail. With correction on, each
 disc page goes to the printer as a 600 dpi image, clipped to the printable ring. The preview shows
-the design itself, not the pre-compensated image.
+how the disc will look at the chosen correction: the design itself at 100%, darker (glossy) or
+lighter (matte) below that.
 
 1. Send the job (GUI: *Print → Printable Discs → Print on Disc…*, or `discdesign disc … --print`).
 2. Wait for the printer to ask for the disc. Then take the multi-purpose tray from the back
@@ -235,13 +310,17 @@ round. If the left gap is wider than the right, the print sits too far right: se
 to (right gap − left gap) ÷ 2, a negative number. Likewise for Y with the bottom and top gaps:
 (bottom − top) ÷ 2, where TOP is printed (+ moves the print down, away from TOP).
 
-Even at High quality a disc prints lighter and flatter than paper: the coating's darkest black
-is only about 27% of the way down from white, and midtones drift toward it. *Tone Correction*
-(Print page, or `--tone`) pre-compensates using the TS702a's measured response (per colour
-channel, `DISC_RESPONSE` in `render.py`). Values above the midtones are aimed at exactly, and
+Even at High quality a matte disc prints lighter and flatter than paper: the coating's darkest
+black is only about 27% of the way down from white, and midtones drift toward it. *Tone Correction*
+(Print page, or `--tone`) pre-compensates using the TS702a's response measured on Verbatim matte
+discs (per colour channel, `DISC_RESPONSES` in `render.py`). Glossy discs go the other way: on a CMC
+WaterShield the midtones print about 10-15% darker than the design, so the glossy correction
+lightens them. *Disc Surface* (or `--media`) picks which correction is used and is Glossy by
+default; set it to Matte for Verbatim-style matte discs. `--tone 0` sends the design unchanged. Values above the midtones are aimed at exactly, and
 the shadows ease down to the coating's limit so they keep their detail. With correction on, each
 disc page goes to the printer as a 600 dpi image, clipped to the printable ring. The preview shows
-the design itself, not the pre-compensated image.
+how the disc will look at the chosen correction: the design itself at 100%, darker (glossy) or
+lighter (matte) below that.
 
 1. Send the job (GUI: *Print → Printable Discs → Print on Disc…*, or `discdesign disc … --print`).
 2. Wait for the printer to ask for the disc. Then take the multi-purpose tray from the back
@@ -277,12 +356,17 @@ so saved projects can find their artwork again. Your system fonts are used throu
 
 ## Printing directly
 
-The printer button next to **Export PDF** (Ctrl+P; Ctrl+Shift+P for only the current album, and
-the Export menu has both) opens the system print dialog and sends the same pages that Export PDF
-writes. The pages go to CUPS as they are, with scaling turned off (`print-scaling=none`), so they
-print at actual size. Pick the paper type (e.g. glossy photo paper) in the dialog's printer
-options. For the two-sided booklet and cards, print the pages one at a time with the dialog's
-page range.
+The **Print** button (Ctrl+P) prints what the preview is showing, and is named after it: *Print
+Booklet* (both sides), *Print Tray Card*, *Print Disc Labels*, *Print Disc* and so on. A piece printed
+this way is alone on its sheet. On the Print and Cut pages it prints the sheet you are looking at. Under
+Global it is **Print All** (Ctrl+Shift+P): choose from the list of what the project has, and each job
+goes to its own printer after the one before it was sent. The arrow next to it has the other pieces
+and the PDF exports.
+
+Printers are chosen on the Print page or in Preferences; without one, the system print dialog
+opens. The pages go to CUPS as they are, with scaling turned off (`print-scaling=none`), so they
+print at actual size. If a printer can't print both sides, Disc Design stops for you to turn the
+sheet over.
 
 From the command line, `render --print [PRINTER]` sends the pages straight to CUPS, with or
 without `-o` to keep the PDF as well. On a printer that can't print both sides, it stops before
@@ -363,7 +447,7 @@ Avery 8692 sheets are already die-cut.
 1. **Registration Marks** are on by default (Print or Cut page). Export and print the PDF. The
    pages to cut get Silhouette type-1 marks (5 mm square at the top-left, 10 mm × 0.5 mm L marks,
    10 mm from the edges) and have no crop marks.
-2. Press **Find** to connect to the cutter, then run a **Test Cut** on a scrap of your card stock.
+2. Press **Find** to connect to the cutter. Then print the **Test Sheet** and cut it (see below).
    A 10 mm square with a triangle inside is cut 10 mm from the mat's top-left corner. The
    settings start at the tested glossy photo paper preset: ES mat, force 25, speed 5, AutoBlade
    depth 8.
@@ -382,14 +466,27 @@ and press the ES button.
 |---|---|---|---|---|---|
 | Glossy photo paper, ES mat | ES | 25 | 5 | 8 | tested on 0.22 mm glossy with a new AutoBlade: clean, no slip; also scores fold lines (depth 1, force 15) |
 
-For other paper choose **Custom**, start from the glossy settings and adjust with test cuts.
+For other paper choose **Custom**, start from the glossy settings and adjust with the test sheet.
 
 A worn blade cuts much shallower than its depth setting suggests: if the cut stops short, try a
 new AutoBlade before raising the numbers. For a manual (ratchet) blade, set AutoBlade Depth to 0
 and set the depth on the blade.
 
 Fold lines can be creased with the **embossing tool** (tool holder 2 by default, with the blade in
-holder 1), a **light blade score** (holder 1, depth 1), a **perforation**, or not at all.
+holder 1), a **light blade score** (holder 1, depth 1), a **perforation**, or not at all. The embossing
+tool is for the adhesive mat only: on the electrostatic mat it drags the mat until it loses its grip
+(tested on heavy glossy photo paper), so Disc Design won't use the two together and switches the fold
+lines to the blade score. Crease force stops at 25.
+
+**Test Sheet** (Cut page): *Print…* prints a sheet with registration marks, a test cut (a square
+with a triangle inside) and a strip with fold lines at forces 5, 10, 15, 20 and 25, each printed
+beside its line (crease forces stop at 25: at 30 the embossing tool held the mat so hard the Cameo couldn't move it). Put it on the mat like any print & cut sheet and press *Cut…*: the Cameo finds the
+marks, creases the lines with the current fold setting (the embossing tool by default) and cuts the
+square, the triangle and the strip out. The triangle should lift out cleanly; fold the strip along
+each line and use the lowest force that folds cleanly without cracking the surface.
+
+Every job Disc Design sends finds the registration marks on the paper before anything touches it:
+a job that would cut or crease without them is refused, so nothing lands off the paper and on the mat.
 
 Command line equivalents:
 
@@ -401,7 +498,8 @@ Command line equivalents:
 ./discdesign.sh cut ~/Music/A --page 1 --material glossy-photo-es
 ./discdesign.sh cut ~/Music/A --page 1 --mat es --force 30 --depth 8
 ./discdesign.sh cut ~/Music/A --page 1 --dry-run cmds.txt   # just write the commands
-./discdesign.sh cut ~/Music/A --test-cut
+./discdesign.sh cut ~/Music/A --test-sheet-pdf test.pdf    # print this test sheet, then:
+./discdesign.sh cut ~/Music/A --test-sheet                  # or pick the forces: --test-sheet 15 20 25
 ```
 
 Give `cut` the same sources and options you exported with, so its page numbers match the PDF.
@@ -409,7 +507,7 @@ Give `cut` the same sources and options you exported with, so its page numbers m
 Material presets (`--material`, or Material on the Cut page): `plain-paper-es`, `photo-light-es`
 (light 30 lb photo paper for folding booklets), `glossy-photo-es`, `satin-photo-es`,
 `matte-photo-es`, `cardstock-es`. All are for the electrostatic mat. Only `glossy-photo-es` is
-tested on a Cameo 5; the others are starting points, so do a test cut on a scrap first.
+tested on a Cameo 5; the others are starting points, so cut the test sheet first.
 Protocol notes and test results are in [docs/cameo5-findings.md](docs/cameo5-findings.md).
 Bluetooth uses the `bleak` package (the Flatpak includes it and has BlueZ access). Keep the Cameo
 in range, and close Silhouette Studio or Silhouette Go on other devices: a connected Cameo

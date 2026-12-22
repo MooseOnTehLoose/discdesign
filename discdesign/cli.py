@@ -21,8 +21,8 @@ import time
 from pathlib import Path
 
 from .model import Project, fmt_time
-from .render import (DISC_INNER_RANGE, DISC_OUTER_RANGE, PIECES, calibration_page, disc_test_page,
-                     duplex_test, render_disc_pdf, render_pdf)
+from .render import (DISC_INNER_RANGE, DISC_OUTER_RANGE, DISC_TYPES, PIECES, apply_disc_type,
+                     calibration_page, disc_test_page, duplex_test, render_disc_pdf, render_pdf)
 
 # CUPS options for a printable disc in the disc tray (Canon driverless/IPP
 # Everywhere queues: PageSize 120x120mm, InputSlot Disc, MediaType Disc).
@@ -178,6 +178,9 @@ def main(argv=None):
     r.add_argument("--no-crop-marks", action="store_true")
     r.add_argument("--label-offset", nargs=2, type=float, metavar=("X_MM", "Y_MM"),
                    help="Avery 8692 printer calibration offset")
+    r.add_argument("--label-position", choices=["1", "2", "both"],
+                   help="which label on the Avery sheet to print first: 1 (top), 2 (bottom, to use up a sheet), "
+                        "or both (a single disc is printed twice)")
     r.add_argument("--rotate-inside", action="store_true",
                    help="turn the booklet's inside page 180° (for manual duplex reloading)")
     r.add_argument("--outlines", action="store_true",
@@ -210,8 +213,11 @@ def main(argv=None):
                     help="fold lines: embossing tool (holder 2), light blade score, perforate, or off")
     ct.add_argument("--crease-holder", type=int, choices=[1, 2])
     ct.add_argument("--crease-force", type=int)
-    ct.add_argument("--test-cut", action="store_true",
-                    help="cut a 10 mm test square at the mat's top-left instead (no marks needed)")
+    ct.add_argument("--test-sheet", nargs="*", type=int, metavar="FORCE",
+                    help="cut the printed test sheet instead (see --test-sheet-pdf): a test cut and a fold "
+                         "line at each force (default 5 10 15 20 25, at most 25), found by its registration marks")
+    ct.add_argument("--test-sheet-pdf", metavar="FILE",
+                    help="write the test sheet to print (with --test-sheet's forces) and stop")
 
     b = sub.add_parser("burn", help="burn an imported album to an audio CD (cdrdao, with CD-TEXT)")
     b.add_argument("source", help="album folder, or a project saved from one")
@@ -234,17 +240,24 @@ def main(argv=None):
                     help="send to a printer's disc tray (default printer if none given)")
     dp.add_argument("--lp-option", action="append", default=[], metavar="NAME=VALUE",
                     help="extra CUPS option, e.g. cupsPrintQuality=Normal to print faster (repeatable)")
+    dp.add_argument("--disc-type", choices=[t[0] for t in DISC_TYPES],
+                    help="set the printable and hub diameters and the surface for a known disc: "
+                         + "; ".join(f"{t[0]}: {t[1]}, {t[2]:g}/{t[3]:g} mm, {t[4]}" for t in DISC_TYPES)
+                         + " (--outer, --inner and --media then adjust it)")
     dp.add_argument("--outer", type=float, metavar="MM",
-                    help=f"printable diameter ({DISC_OUTER_RANGE[0]:g}-{DISC_OUTER_RANGE[1]:g}, default 118)")
+                    help=f"printable diameter ({DISC_OUTER_RANGE[0]:g}-{DISC_OUTER_RANGE[1]:g}, default 117.5)")
     dp.add_argument("--inner", type=float, metavar="MM",
-                    help=f"unprinted hub diameter ({DISC_INNER_RANGE[0]:g}-{DISC_INNER_RANGE[1]:g}, default 41; "
-                         "hub-printable discs ~22)")
+                    help=f"unprinted hub diameter ({DISC_INNER_RANGE[0]:g}-{DISC_INNER_RANGE[1]:g}, default 24 "
+                         "for hub-printable discs; ~41 for others)")
     dp.add_argument("--offset", nargs=2, type=float, metavar=("X_MM", "Y_MM"),
                     help="tray alignment: move the print right/down (negative: left/up)")
     dp.add_argument("--copies", type=int, help="print each disc this many times")
     dp.add_argument("--tone", type=float, metavar="PCT",
-                    help="tone correction for the disc's light, flat print, 0-100 (default 100; 0 = send the "
+                    help="tone correction for how the disc's surface prints, 0-100 (default 100; 0 = send the "
                          "design unchanged, as vectors)")
+    dp.add_argument("--media", choices=["matte", "glossy"],
+                    help="the disc's surface: picks the tone correction. glossy (default) lightens, as "
+                         "measured on CMC WaterShield; matte darkens, as measured on Verbatim matte")
     dp.add_argument("--test", action="store_true", help="an alignment test page instead of the album art")
 
     da = sub.add_parser("disc-align", help="measure the disc-tray offsets from a scan of the printed "
@@ -383,6 +396,8 @@ def main(argv=None):
             o.card_back_rotate_180 = True
         if args.label_offset:
             o.label_offset_x_mm, o.label_offset_y_mm = args.label_offset
+        if args.label_position:
+            o.label_position = 0 if args.label_position == "both" else int(args.label_position)
         if args.cut_marks:
             o.cut_marks = True
         if not args.output and args.print_to is None:
@@ -412,6 +427,8 @@ def main(argv=None):
                 print(f"! {Path(src).name}: {w}", file=sys.stderr)
             projs.append(proj)
         o = projs[0].output if projs else Output()    # shared by every album in the batch
+        if args.disc_type:
+            apply_disc_type(o, args.disc_type)
         if args.outer is not None:
             o.disc_outer_mm = args.outer
         if args.inner is not None:
@@ -420,6 +437,8 @@ def main(argv=None):
             o.disc_offset_x_mm, o.disc_offset_y_mm = args.offset
         if args.copies:
             o.disc_copies = args.copies
+        if args.media:
+            o.disc_media = args.media
         if args.tone is not None:
             o.disc_tone = min(max(args.tone, 0.0), 100.0) / 100
         if not args.output and args.print_to is None:
@@ -593,7 +612,8 @@ def main(argv=None):
         return 0
 
     if args.cmd == "cut":
-        from .cutter import (Cameo, CutSettings, CutterError, build_job, build_test_cut, cut_sheets,
+        from .cutter import (TEST_CREASE_FORCES, Cameo, CutSettings, CutterError, build_job, build_test_sheet,
+                             cut_sheets, render_test_sheet,
                              job_text)
         projs = [_load(src)[0] for src in args.source]
         o = projs[0].output
@@ -620,9 +640,19 @@ def main(argv=None):
             st.search_x, st.search_y = args.search_shift
         if args.offset:
             st.offset_x, st.offset_y = args.offset
-        if args.test_cut:
-            cmds = build_test_cut(st)
-            what = "test cut"
+        forces = [f for f in (args.test_sheet or []) if 1 <= f <= 25][:7] or list(TEST_CREASE_FORCES)
+        if args.test_sheet_pdf:
+            render_test_sheet(args.test_sheet_pdf, o.paper, forces)
+            print(f"Wrote {args.test_sheet_pdf}. Print it at actual size, then cut it with --test-sheet "
+                  f"(the same forces).")
+            return 0
+        if args.test_sheet is not None:
+            try:
+                cmds = build_test_sheet(st, o.paper, forces)
+            except CutterError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
+            what = "test sheet"
         else:
             sheets = cut_sheets(projs, args.pieces)
             if args.list or args.page is None:
@@ -638,7 +668,11 @@ def main(argv=None):
                 return 1
             if sheet.problems:
                 print(f"! {'; '.join(sheet.problems)}", file=sys.stderr)
-            cmds = build_job(sheet, st)
+            try:
+                cmds = build_job(sheet, st)
+            except CutterError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
             what = f"page {sheet.page} ({sheet.title})"
         if args.dry_run:
             Path(args.dry_run).write_text(job_text(cmds))

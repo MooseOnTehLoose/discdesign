@@ -1,5 +1,5 @@
-"""App-wide settings (not saved in projects): online lookup preferences and keys, the
-window's size, and saved designs (a Style, element changes included, to reuse on any album).
+"""App-wide settings (not saved in projects): keyboard shortcuts, printers, what new projects
+start with, online lookup preferences and keys, the window's size, and saved designs (a Style, element changes included, to reuse on any album).
 
 Kept as JSON in $XDG_CONFIG_HOME/discdesign/settings.json (inside the Flatpak that is
 ~/.var/app/<app id>/config/discdesign), readable only by the user because it can hold
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "discdesign" / "settings.json"
@@ -24,6 +24,14 @@ BIO_SOURCES = [
     ("librefm", "Libre.fm", "Free, no key; short texts"),
 ]
 
+OWN_STYLE = "@style"        # AppSettings.new_album_design: new projects use default_style
+
+# Output fields that belong to the printer, cutter or drive rather than to an album: every new
+# project gets them as they were last set
+MACHINE_FIELDS = ("label_offset_x_mm", "label_offset_y_mm", "disc_offset_x_mm", "disc_offset_y_mm",
+                  "inside_rotate_180", "card_back_rotate_180", "cutter", "cut_offset_x", "cut_offset_y",
+                  "crease_holder", "burn_device")
+
 
 @dataclass
 class AppSettings:
@@ -37,7 +45,18 @@ class AppSettings:
     window_width: int = 1320
     window_height: int = 860
     window_maximized: bool = False
-    new_album_design: str = ""      # saved design new albums start with ("" = the open album's look)
+    # what new projects look like: a saved design, OWN_STYLE = default_style, "" = like the open one
+    new_album_design: str = ""
+    default_style: dict = field(default_factory=dict)       # model.Style fields
+    default_output: dict = field(default_factory=dict)      # model.Output fields; {} = like the open project
+    machine: dict = field(default_factory=dict)             # MACHINE_FIELDS, as last set anywhere
+    shortcuts: dict = field(default_factory=dict)           # action -> [accelerators], where changed
+    appearance: str = "system"      # system | light | dark
+    reopen_last: bool = False       # open the last project when the app starts
+    last_project: str = ""
+    music_folder: str = ""          # where file dialogs start when no project is open
+    nudge_mm: float = 0.5           # arrow keys move an element this far
+    nudge_big_mm: float = 5.0       # and with Shift
     # the printer each print job goes to (a CUPS queue; "" = choose in the print dialog)
     printer_inserts: str = ""
     printer_labels: str = ""
@@ -54,8 +73,20 @@ class AppSettings:
             data = json.loads(CONFIG.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return cls()
-        types = {f.name: type(f.default) for f in fields(cls)}
+        if not isinstance(data, dict):
+            return cls()
+        types = {k: type(v) for k, v in cls().__dict__.items()}
+        data = {k: float(v) if types.get(k) is float and type(v) is int else v for k, v in data.items()}
         return cls(**{k: v for k, v in data.items() if k in types and isinstance(v, types[k])})
+
+    @classmethod
+    def update(cls, **values) -> "AppSettings":
+        """Change some settings, leaving what other windows saved since alone."""
+        prefs = cls.load()
+        for k, v in values.items():
+            setattr(prefs, k, v)
+        prefs.save()
+        return prefs
 
     def save(self) -> None:
         CONFIG.parent.mkdir(parents=True, exist_ok=True)

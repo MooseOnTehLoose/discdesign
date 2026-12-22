@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import io
 import math
+import threading
 from contextlib import contextmanager
-from dataclasses import dataclass
-from functools import lru_cache
+from dataclasses import dataclass, replace
+from functools import lru_cache, wraps
 from typing import Callable
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageMath, ImageOps
 from reportlab.lib.colors import Color, HexColor
 from reportlab.lib.units import inch, mm
 from reportlab.lib.utils import ImageReader, simpleSplit
@@ -23,7 +24,20 @@ from reportlab.pdfgen.canvas import FILL_EVEN_ODD
 from reportlab.pdfgen.canvas import Canvas as _RLCanvas
 
 from . import fonts
-from .model import Disc, ElementStyle, Project, fmt_time
+from .model import Disc, ElementStyle, Project, TrackLayout, fmt_time
+
+# The app draws from several threads (preview, printing, cut list), but pdfium isn't thread-safe
+# and the image caches are shared: whatever draws or reads a PDF holds this lock.
+RENDER_LOCK = threading.RLock()
+
+
+def one_at_a_time(fn):
+    @wraps(fn)
+    def locked(*args, **kwargs):
+        with RENDER_LOCK:
+            return fn(*args, **kwargs)
+    return locked
+
 
 # ------------------------------------------------------------------ geometry (mm)
 
@@ -54,7 +68,71 @@ DISC_SPINDLE = 15.0                # the disc's real centre hole
 # channel, measured from a 600 dpi scan against the design with the disc's
 # own white as 255: printed = floor + (255 - floor) * (value / 255) ** gamma.
 # The floor is the darkest the disc coating shows, whatever ink goes down.
-DISC_RESPONSE = ((69.0, 1.15), (69.0, 1.20), (68.5, 1.34))   # R, G, B: (floor, gamma)
+# Matte was measured on Verbatim white matte inkjet discs. Glossy was measured on a CMC
+# WaterShield (300 dpi scan of an uncorrected print, 2026-12-20): midtones print darker than
+# the design, so its correction lightens them.
+DISC_RESPONSES = {
+    "matte": ((69.0, 1.15), (69.0, 1.20), (68.5, 1.34)),   # R, G, B: (floor, gamma)
+    "glossy": ((58.0, 1.70), (69.0, 2.20), (61.5, 2.05)),
+}
+DISC_MEDIA = [("glossy", "Glossy inkjet (CMC)"), ("matte", "Matte inkjet (Verbatim)")]
+
+# Disc templates: (id, name, printable diameter mm, hub diameter mm, surface). Measured from
+# 600 dpi scans of blank discs, with about 0.25 mm kept clear of each edge of the white
+# coating so tray-loading error (about +-0.2 mm) doesn't put ink on bare plastic.
+#   CMC Pro WaterShield CD-R (TCDR-WPP-SB-WS1), white high gloss, hub-printable: disc 119.7,
+#   coating out to about 118.0, clear stacking ring to about 23.5 (scanned 2026-12-16).
+#   Verbatim 95252, white matte: disc 119.9, coating 118.5, hub not printable.
+DISC_TYPES = [
+    ("cmc-watershield", "CMC Pro WaterShield (glossy, hub-printable)", 117.5, 24.0, "glossy"),
+    ("verbatim-matte", "Verbatim white matte inkjet", 118.0, 41.0, "matte"),
+]
+
+
+def disc_type_of(out) -> str:
+    """The template these print settings match, or "custom"."""
+    for tid, _name, outer, inner, media in DISC_TYPES:
+        if (abs(out.disc_outer_mm - outer) < 0.05 and abs(out.disc_inner_mm - inner) < 0.05
+                and out.disc_media == media):
+            return tid
+    return "custom"
+
+
+def apply_disc_type(out, tid: str) -> bool:
+    """Set the printable and hub diameters and surface from a template."""
+    for t, _name, outer, inner, media in DISC_TYPES:
+        if t == tid:
+            out.disc_outer_mm, out.disc_inner_mm, out.disc_media = outer, inner, media
+            return True
+    return False
+
+
+# what the New Project wizard offers: a labelled CD-R, or a printable disc template
+DISC_CHOICES = [
+    ("label", "Plain CD-R with Label Sheet", "Print a label on an Avery 8692 sheet and stick it on"),
+    ("verbatim-matte", "Verbatim Matte", "Print straight onto the disc: white matte, hub not printed"),
+    ("cmc-watershield", "CMC Glossy", "Print straight onto the disc: WaterShield, printed to the hub"),
+]
+
+
+def disc_choice(out) -> str:
+    """The disc chosen: label, a DISC_TYPES id, "custom", or "" if never chosen."""
+    if out.disc_kind == "printed":
+        return disc_type_of(out)
+    return "label" if out.disc_kind == "label" else ""
+
+
+def apply_disc_choice(out, choice: str) -> None:
+    """Choose a labelled CD-R ("label") or a printable disc (a DISC_TYPES id, or "custom")."""
+    rest = [k for k in out.pieces if k != "disc_labels"]
+    if choice == "label":
+        out.disc_kind, out.pieces = "label", rest + ["disc_labels"]
+    else:
+        out.disc_kind, out.pieces = "printed", rest
+        apply_disc_type(out, choice)
+
+
+DISC_RESPONSE = DISC_RESPONSES["matte"]
 DISC_TONE_KNEE = 130.0             # design values above this are aimed at exactly
 DISC_RASTER_DPI = 600
 
@@ -72,14 +150,22 @@ def stringWidth(text, font, size):
     return sum(_rl_stringWidth(seg, f, size) for seg, f in fonts.runs(text, font))
 
 
+# Text effects (Style.text_effect, ElementStyle.effect). outline and box are drawn
+# round each line; frosted, blur and scrim are drawn once behind a whole element
+# (see _draw_patch), as an image made from the art underneath.
+EFFECTS = ("none", "outline", "box", "frosted", "blur", "scrim")
+PATCH_EFFECTS = ("frosted", "blur", "scrim")
+
+
 class TextColor(Color):
-    """A project's text colour, carrying the style's outline or box (Style.text_effect):
+    """A project's text colour, carrying the style's text effect (Style.text_effect):
     any text the canvas draws in it gets that effect."""
 
     def __init__(self, base: Color, effect="none", effect_color: Color | None = None, alpha=None,
-                 box_shape="rounded"):
+                 box_shape="rounded", strength=0.5):
         super().__init__(base.red, base.green, base.blue, base.alpha if alpha is None else alpha)
-        self.effect = effect if effect in ("outline", "box") else "none"
+        self.strength = strength
+        self.effect = effect if effect in EFFECTS else "none"
         self.effect_color = effect_color or Color(0, 0, 0)
         self.box_shape = "square" if box_shape == "square" else "rounded"
 
@@ -101,8 +187,10 @@ class Canvas(_RLCanvas):
     _dd_page_label = ""
     _dd_page_side = ""       # front | back of a two-sided sheet ("" = one-sided)
     _dd_page_flip = ""       # long | short: the edge the sheet turns over on
+    _dd_bgs: list = None     # the art drawn on this page so far (see draw_image_cover)
 
     def showPage(self):
+        self._dd_bgs = []
         if self._dd_labels is not None:
             self._dd_labels.append(self._dd_page_label)
         if self._dd_pages is not None:
@@ -147,7 +235,8 @@ class Canvas(_RLCanvas):
                 self.setFillColor(TextColor(el.text_color, getattr(old_fill, "effect", "none"),
                                             getattr(old_fill, "effect_color", None),
                                             alpha=getattr(old_fill, "alpha", 1),
-                                            box_shape=getattr(old_fill, "box_shape", "rounded")))
+                                            box_shape=getattr(old_fill, "box_shape", "rounded"),
+                                            strength=getattr(old_fill, "strength", 0.5)))
             try:
                 return self._runs_draw_plain(x, y, text, anchor, **kw)
             finally:
@@ -163,6 +252,12 @@ class Canvas(_RLCanvas):
         if text.strip():
             self.dd_box(x0, y - size * 0.25, total, size * 0.98)
         effect, ecol = self._effect() if text.strip() else ("none", None)
+        if effect in PATCH_EFFECTS:
+            m = self._currentMatrix
+            pts = [(m[0] * px + m[2] * py + m[4], m[1] * px + m[3] * py + m[5])
+                   for px in (x0, x0 + total) for py in (y - size * 0.25, y + size * 0.73)]
+            xs, ys = [q[0] for q in pts], [q[1] for q in pts]
+            self._patch_text(effect, ecol, size, box=(min(xs), min(ys), max(xs), max(ys)))
         if effect == "box":
             pad = size * BOX_PAD
             self.saveState()
@@ -184,6 +279,31 @@ class Canvas(_RLCanvas):
             return super().drawString(x0, y, text, **kw)
         self._segments(x0, y, parts, size)
         self.setFont(font, size)
+
+    def _patch_text(self, effect, ecol, size, box=None, arc=None):
+        """Note text that wants a patch effect: its element draws one patch behind all
+        of its text when it ends (see element()); text outside any element gets its own."""
+        m = self._currentMatrix
+        scale = math.sqrt(abs(m[0] * m[3] - m[1] * m[2])) or 1.0
+        if arc is not None:   # (cx, cy, radius, thickness, a0, a1) in the current coordinates
+            cx, cy, r, th, a0, a1 = arc
+            rot = math.atan2(m[1], m[0])
+            arc = (m[0] * cx + m[2] * cy + m[4], m[1] * cx + m[3] * cy + m[5],
+                   r * scale, th * scale, a0 + rot, a1 + rot)
+        el = self._dd_els[-1] if self._dd_els else None
+        k = getattr(getattr(self, "_fillColorObj", None), "strength", 0.5)
+        if el is not None and el.es.effect_strength >= 0:
+            k = el.es.effect_strength
+        fx = (effect, ecol, self._box_square(), min(max(k, 0.0), 1.0))
+        if el is None:
+            _draw_patch(self, fx, size * scale, [box] if box else [], [arc] if arc else [])
+            return
+        el.fx = el.fx or fx
+        el.fx_size = max(el.fx_size, size * scale)
+        if box:
+            el.fx_boxes.append(box)
+        if arc:
+            el.fx_arcs.append(arc)
 
     def _segments(self, x0, y, parts, size, mode=0):
         """Draw the font runs from x0; text render mode 1 strokes them (the outline)."""
@@ -239,8 +359,9 @@ def _load_image(path: str) -> Image.Image | None:
 
 @lru_cache(maxsize=64)
 def _cover_crop(path: str, w_mm: float, h_mm: float, dpi: int = 300, fade=None):
-    """Centre-crop the image to the box aspect and cap resolution; returns ImageReader.
-    fade = (rgb, max_alpha, height_fraction) blends a smooth gradient into the bottom."""
+    """Centre-crop the image to the box aspect and cap resolution; returns
+    (ImageReader, the PIL image). fade = (rgb, max_alpha, height_fraction) blends a
+    smooth gradient into the bottom."""
     im = _load_image(path)
     if im is None:
         return None
@@ -267,16 +388,22 @@ def _cover_crop(path: str, w_mm: float, h_mm: float, dpi: int = 300, fade=None):
     buf = io.BytesIO()
     im.save(buf, "JPEG", quality=92)
     buf.seek(0)
-    return ImageReader(buf)
+    return ImageReader(buf), im
 
 
-def draw_image_cover(c: Canvas, path: str, x, y, w, h, fade=None) -> bool:
-    """Fill the box (points) with the image, cropping to fit. Returns False if no image."""
-    img = _cover_crop(path, round(w / mm, 1), round(h / mm, 1), fade=fade)
-    if img is None:
+def draw_image_cover(c: Canvas, path: str, x, y, w, h, fade=None) -> dict | bool:
+    """Fill the box (points) with the image, cropping to fit. Returns False if no
+    image, else the canvas's record of it (set its "veil" to the colour drawn over it)."""
+    got = _cover_crop(path, round(w / mm, 1), round(h / mm, 1), fade=fade)
+    if got is None:
         return False
+    img, im = got
     c.drawImage(img, x, y, w, h)
-    return True
+    rec = {"im": im, "rect": (x, y, w, h), "m": tuple(c._currentMatrix), "veil": None}
+    if c._dd_bgs is None:
+        c._dd_bgs = []
+    c._dd_bgs.append(rec)
+    return rec
 
 
 def fit_size(text, font, max_size, width, min_size=4.0) -> float:
@@ -305,9 +432,10 @@ class Ctx:
         self.reg, self.bold, self.ital, self.boldital = fonts.family(s.font)
         self.bg = _col(s.background)
         ecol = _col(s.effect_color)
-        self.fg = TextColor(_col(s.text), s.text_effect, ecol, box_shape=s.box_shape)
-        self.accent = TextColor(_col(s.accent), s.text_effect, ecol, box_shape=s.box_shape)
-        self.muted = TextColor(self.fg, s.text_effect, ecol, alpha=0.72, box_shape=s.box_shape)
+        k = s.effect_strength
+        self.fg = TextColor(_col(s.text), s.text_effect, ecol, box_shape=s.box_shape, strength=k)
+        self.accent = TextColor(_col(s.accent), s.text_effect, ecol, box_shape=s.box_shape, strength=k)
+        self.muted = TextColor(self.fg, s.text_effect, ecol, alpha=0.72, box_shape=s.box_shape, strength=k)
         self.bleed = proj.output.bleed_mm * mm
         self.album = None   # which loaded album this is (preview hit-testing)
 
@@ -324,6 +452,7 @@ class Ctx:
 
 ELEMENT_LABELS = {
     "front.title": "Title", "front.artist": "Artist", "front.year": "Year", "front.bar": "Accent bar",
+    "front.title_bar": "Title bar",
     "back.artist": "Artist", "back.title": "Title", "back.rule": "Divider line",
     "back.footer": "Footer (℗, catalogue, time)", "back.credits": "Album credits",
     "back.tracklist": "Track list",
@@ -334,6 +463,7 @@ ELEMENT_LABELS = {
     "bio.sources": "Source lines", "bio.qr": "Samples QR code",
     "bio.bandcamp_qr": "Bandcamp QR code",
     "spine.text": "Spine text", "spine.catalog": "Spine catalogue number",
+    "text_bar": "Text bar", "arc_top": "Bar behind title", "arc_bottom": "Bar behind artist",
     "title": "Title", "artist": "Artist", "ring": "Accent ring", "number": "Disc number",
     "subtitle": "Disc title", "tracks": "Track list",
     "tray_in.art": "Artwork", "tray_in.title": "Title",
@@ -366,9 +496,14 @@ class _El:
             new = fonts.family(es.font)
             self.font_map = dict(zip((ctx.reg, ctx.bold, ctx.ital, ctx.boldital), new))
         self.text_color = _col(es.color) if es.color else None
-        self.effect = es.effect if es.effect in ("none", "outline", "box") else ""
+        self.effect = es.effect if es.effect in EFFECTS else ""
         self.effect_color = _col(es.effect_color) if es.effect_color else None
         self.box_shape = es.box_shape if es.box_shape in ("rounded", "square") else ""
+        self.ring = None        # (x, y, inner, outer radius), page points, if it is a ring or part of one
+        self.fx = None          # (effect, colour, square) of a patch effect its text asked for
+        self.fx_size = 0.0      # the largest such text, page points
+        self.fx_boxes = []      # that text's boxes, page points
+        self.fx_arcs = []       # and its curved bands (see Canvas._patch_text)
 
     def color(self, default):
         """The colour for a non-text part (a line, a ring): the element's own if it has one."""
@@ -407,12 +542,18 @@ def element(c: "Canvas", ctx: "Ctx", name: str, x: float, y: float):
             del c._code[mark:]          # drawn only to measure it: leave it out of the page
         c.restoreState()
         c._dd_els = parent_els
+        if el.fx and not es.hidden:     # one patch behind all the element's text, under it
+            end = len(c._code)
+            _draw_patch(c, el.fx, el.fx_size, el.fx_boxes, el.fx_arcs)
+            patch = c._code[end:]
+            del c._code[end:]
+            c._code[mark:mark] = patch
         if parent_els and el.box:       # a nested element is part of its parent's box too
             for px, py in ((el.box[0], el.box[1]), (el.box[2], el.box[3])):
                 parent_els[-1].extend(px, py)
         hits = getattr(c, "_dd_hits", None)
         if hits is not None and el.box:
-            hits.append({"id": eid, "page": c.getPageNumber(), "box": el.box,
+            hits.append({"id": eid, "page": c.getPageNumber(), "box": el.box, "ring": el.ring,
                          "album": getattr(ctx, "album", None), "hidden": es.hidden,
                          "frame": tuple((getattr(c, "_dd_frame", None) or (1, 0, 0, 1, 0, 0))[:4])})
             if es.hidden:               # the preview shows where a hidden element would be
@@ -442,36 +583,48 @@ def element(c: "Canvas", ctx: "Ctx", name: str, x: float, y: float):
 
 @dataclass
 class _Item:
-    kind: str           # header | track | credit
+    kind: str           # header | track | more (the rest of a long title) | credit
     text: str = ""
     num: str = ""
     dur: str = ""
     artist: str = ""
+    gap: float = 1.0    # line height, x the normal one (extra room goes above the line)
+
+
+def _track_layout(c: Canvas, ctx: Ctx) -> TrackLayout:
+    """The track list layout chosen for the piece being drawn."""
+    return ctx.p.style.track_layout(getattr(c, "_dd_scope", ""))
+
+
+def _num_indent(num_w, s):
+    """How far the titles start from the left of the column."""
+    return num_w + s * 0.55 if num_w else 0
 
 
 def _tracklist_items(ctx: Ctx, discs: list[Disc], with_credits: bool,
-                     headers: bool = True) -> list[_Item]:
+                     headers: bool = True, tl: TrackLayout | None = None) -> list[_Item]:
     items = []
+    tl = tl or TrackLayout()
     multi = len(ctx.p.discs) > 1 and headers
     for d in discs:
         if multi:
             head = f"Disc {d.number}" + (f" · {d.title}" if d.title else "")
             if ctx.p.style.show_durations and d.total_seconds:
                 head += f"  ({fmt_time(d.total_seconds)})"
-            items.append(_Item("header", head))
+            items.append(_Item("header", head, gap=tl.spacing))
         for t in d.tracks:
-            items.append(_Item("track", t.title or "Untitled", f"{t.number}.",
+            items.append(_Item("track", t.title or "Untitled", f"{t.number}." if tl.numbers else "",
                                fmt_time(t.duration) if (t.duration and ctx.p.style.show_durations) else "",
-                               t.artist))
-            if with_credits and t.credits and ctx.p.style.show_track_credits:
+                               t.artist, tl.spacing))
+            if with_credits and t.credits:
                 items.append(_Item("credit", t.credits))
-            if with_credits and t.samples and ctx.p.style.show_track_credits:
+            if with_credits and t.samples:
                 items.append(_Item("credit", "Samples " + "; ".join(t.samples)))
     return items
 
 
 def _item_h(it: _Item, s: float) -> float:
-    return {"header": s * 1.75, "track": s * 1.32, "credit": s * 1.12}[it.kind]
+    return {"header": s * 1.75, "track": s * 1.32, "more": s * 1.15, "credit": s * 1.12}[it.kind] * it.gap
 
 
 def _split_columns(items, s, ncols):
@@ -486,7 +639,7 @@ def _split_columns(items, s, ncols):
         acc += _item_h(it, s)
         # break after a track/credit group, never right after a header
         if (len(cols) < ncols - 1 and acc >= target - s * 0.6 and it.kind != "header"
-                and (nxt is None or nxt.kind != "credit")):
+                and (nxt is None or nxt.kind not in ("credit", "more"))):
             cols.append(cur)
             cur, acc = [], 0.0
     cols.append(cur)
@@ -494,94 +647,204 @@ def _split_columns(items, s, ncols):
 
 
 def draw_tracklist(c: Canvas, ctx: Ctx, discs, x, y_top, w, h, max_size=10.5,
-                   min_size=4.5, with_credits=True, align_center=False, headers=True):
-    """Draw the track list inside the box (points), shrinking / splitting to fit."""
-    base = _tracklist_items(ctx, discs, with_credits, headers)
+                   min_size=4.5, with_credits=True, headers=True):
+    """Draw the track list inside the box (points), shrinking / splitting to fit. A list still
+    too long has its credit lines shortened, then left out, rather than lose tracks."""
+    tl = _track_layout(c, ctx)
+    base = _tracklist_items(ctx, discs, with_credits, headers, tl)
     if not base:
         return
     gutter = 5 * mm
+    if tl.size:
+        max_size, min_size = tl.size, min(min_size, tl.size)
 
-    def layout(s, ncols):
-        """The items with credit lines wrapped to the column (at most 3 lines each)."""
+    def layout(s, ncols, most=3):
+        """The items with credit lines wrapped to the column (at most *most* lines each), and
+        in columns the user asked for, long titles too."""
         col_w = (w - gutter * (ncols - 1)) / ncols
-        indent = max([stringWidth(i.num, ctx.reg, s) for i in base if i.kind == "track"] or [0]) + s * 0.55
+        indent = _num_indent(max([stringWidth(i.num, ctx.reg, s) for i in base if i.kind == "track"] or [0]), s)
         fs = s * 0.76
         out = []
         for it in base:
+            if it.kind == "track" and tl.columns:
+                lines = simpleSplit(it.text, ctx.reg, s, max(10, title_room(s, ncols))) or [it.text]
+                if len(lines) > 1:
+                    out += [replace(it, text=lines[0], artist="")] + [_Item("more", ln) for ln in lines[1:]]
+                    out[-1].artist = it.artist
+                    continue
             if it.kind != "credit":
                 out.append(it)
                 continue
+            if not most:
+                continue
             lines = simpleSplit(it.text, ctx.ital, fs, max(10, col_w - indent)) or [it.text]
-            if len(lines) > 3:
-                lines = lines[:2] + [ellipsize(" ".join(lines[2:]), ctx.ital, fs, col_w - indent)]
+            if len(lines) > most:
+                lines = lines[:most - 1] + [ellipsize(" ".join(lines[most - 1:]), ctx.ital, fs, col_w - indent)]
             out += [_Item("credit", ln) for ln in lines]
         return out
 
-    def fits(s, ncols):
-        cols = _split_columns(layout(s, ncols), s, ncols)
+    def fits(s, ncols, most=3):
+        cols = _split_columns(layout(s, ncols, most), s, ncols)
         return max(sum(_item_h(i, s) for i in col) for col in cols) <= h
 
+    def title_room(s, ncols):
+        tracks = [i for i in base if i.kind == "track"]
+        num_w = max([stringWidth(i.num, ctx.reg, s) for i in tracks] or [0])
+        dur_w = max([stringWidth(i.dur, ctx.reg, s) for i in tracks] or [0])
+        return (w - gutter * (ncols - 1)) / ncols - _num_indent(num_w, s) - (dur_w + s * 0.8 if dur_w else 0)
+
+    def titles_fit(s, ncols, wrapped=0.25):
+        """No title is cut short at size *s*, and wrapping them adds few lines (*wrapped*: per track)."""
+        room, over, n = title_room(s, ncols), 0, 0
+        for it in base:
+            if it.kind == "track":
+                n += 1
+                if stringWidth(it.text, ctx.reg, s) > room:
+                    over += len(simpleSplit(it.text, ctx.reg, s, max(10, room))) - 1
+                    if any(stringWidth(word, ctx.reg, s) > room for word in it.text.split()):
+                        return False
+        return over <= max(2, n * wrapped)
+
     sizes = [max_size - 0.25 * k for k in range(int((max_size - min_size) / 0.25) + 1)]
-    one = next((s for s in sizes if fits(s, 1)), None)
-    two = next((s for s in sizes if s <= 9.5 and fits(s, 2)), None) if w > 60 * mm else None
+    one = next((s for s in sizes if fits(s, 1) and (not tl.columns or titles_fit(s, 1))), None) \
+        if tl.columns in (0, 1) else None
+    two = next((s for s in sizes if s <= 9.5 and fits(s, 2)), None) if w > 60 * mm and not tl.columns else None
     if one is not None and (two is None or one >= 7 or one + 1.5 > two):
-        plan = (one, 1)
+        plan = (one, 1, 3)
     elif two is not None:
-        plan = (two, 2)
+        plan = (two, 2, 3)
     else:
-        plan = (min_size, 2 if w > 60 * mm else 1)
-    s, ncols = plan
-    items = layout(s, ncols)
+        n = tl.columns or (2 if w > 60 * mm else 1)
+        plan = next(((s, n, 3) for share in (0.25, 9) for s in sizes
+                     if tl.columns and titles_fit(s, n, share) and fits(s, n)), None) or \
+            next(((s, n, 3) for s in reversed(sizes) if tl.columns and fits(s, n)), None) or \
+            next(((s, n, most) for most in (2, 1, 0) for s in sizes if s >= min(5, max_size) and fits(s, n, most)),
+                 None) or \
+            next(((s, n, 0) for s in [min_size - 0.25 * k for k in range(int((min_size - 2) / 0.25) + 1)]
+                  if fits(s, n, 0)), (min_size, n, 0))
+    s, ncols, most = plan
+    items = layout(s, ncols, most)
     cols = _split_columns(items, s, ncols)
     col_w = (w - gutter * (ncols - 1)) / ncols
     num_w = max(stringWidth(i.num, ctx.reg, s) for i in items if i.kind == "track") if any(
         i.kind == "track" for i in items) else 0
     dur_w = max([stringWidth(i.dur, ctx.reg, s) for i in items if i.dur] or [0])
 
-    if align_center and ncols == 1:  # centre a short list vertically
-        used = sum(_item_h(i, s) for i in cols[0])
+    if tl.align == "middle":
+        used = max(sum(_item_h(i, s) for i in col) for col in cols)
         y_top -= max(0, (h - used) / 2)
 
     for ci, col in enumerate(cols):
-        cx = x + ci * (col_w + gutter)
-        y = y_top
-        for it in col:
-            ih = _item_h(it, s)
-            if y - ih < y_top - h - 0.5:
-                break
-            if it.kind == "header":
-                y -= ih
-                c.setFillColor(ctx.accent)
-                c.setFont(ctx.bold, s * 1.02)
-                c.drawString(cx, y + s * 0.35, ellipsize(it.text, ctx.bold, s * 1.02, col_w))
-            elif it.kind == "track":
-                y -= ih
-                base = y + s * 0.3
-                c.setFillColor(ctx.accent)
-                c.setFont(ctx.reg, s)
-                c.drawRightString(cx + num_w, base, it.num)
-                c.setFillColor(ctx.fg)
-                tx = cx + num_w + s * 0.55
-                avail = col_w - (tx - cx) - (dur_w + s * 0.8 if dur_w else 0)
-                title = ellipsize(it.text, ctx.reg, s, avail)
-                c.drawString(tx, base, title)
-                if it.artist:
-                    used = stringWidth(title + "  ", ctx.reg, s)
-                    if avail - used > s * 3:
-                        c.setFillColor(ctx.muted)
-                        c.setFont(ctx.ital, s * 0.88)
-                        c.drawString(tx + used, base, ellipsize(it.artist, ctx.ital, s * 0.88, avail - used))
-                if it.dur:
+        _draw_track_column(c, ctx, col, x + ci * (col_w + gutter), y_top, col_w, h, s, num_w, dur_w)
+
+
+def _draw_track_column(c: Canvas, ctx: Ctx, col, cx, y_top, col_w, h, s, num_w, dur_w):
+    """One column of the track list at size *s*. num_w, dur_w: the widest number and length."""
+    y = y_top
+    for it in col:
+        ih = _item_h(it, s)
+        if y - ih < y_top - h - 0.5:
+            break
+        if it.kind == "header":
+            y -= ih
+            c.setFillColor(ctx.accent)
+            c.setFont(ctx.bold, s * 1.02)
+            c.drawString(cx, y + s * 0.35, ellipsize(it.text, ctx.bold, s * 1.02, col_w))
+        elif it.kind in ("track", "more"):
+            y -= ih
+            base = y + s * 0.3
+            c.setFillColor(ctx.accent)
+            c.setFont(ctx.reg, s)
+            c.drawRightString(cx + num_w, base, it.num)
+            c.setFillColor(ctx.fg)
+            tx = cx + _num_indent(num_w, s)
+            avail = col_w - (tx - cx) - (dur_w + s * 0.8 if dur_w else 0)
+            title = ellipsize(it.text, ctx.reg, s, avail)
+            c.drawString(tx, base, title)
+            if it.artist:
+                used = stringWidth(title + "  ", ctx.reg, s)
+                if avail - used > s * 3:
                     c.setFillColor(ctx.muted)
-                    c.setFont(ctx.reg, s)
-                    c.drawRightString(cx + col_w, base, it.dur)
-            else:
-                y -= ih
+                    c.setFont(ctx.ital, s * 0.88)
+                    c.drawString(tx + used, base, ellipsize(it.artist, ctx.ital, s * 0.88, avail - used))
+            if it.dur:
                 c.setFillColor(ctx.muted)
-                fs = s * 0.76
-                c.setFont(ctx.ital, fs)
-                c.drawString(cx + num_w + s * 0.55, y + s * 0.3,
-                             ellipsize(it.text, ctx.ital, fs, col_w - num_w - s * 0.55))
+                c.setFont(ctx.reg, s)
+                c.drawRightString(cx + col_w, base, it.dur)
+        else:
+            y -= ih
+            c.setFillColor(ctx.muted)
+            fs = s * 0.76
+            c.setFont(ctx.ital, fs)
+            tx = cx + _num_indent(num_w, s)
+            c.drawString(tx, y + s * 0.3, ellipsize(it.text, ctx.ital, fs, col_w - (tx - cx)))
+
+
+SPILL_SIZE = 8.0     # the booklet's track list goes on to the right page rather than print smaller
+
+
+def booklet_tracks(ctx: Ctx, discs, w, h_left, h_right, tl: TrackLayout | None = None):
+    """Lay the track list out for the booklet's inside: one full-width column on the left page,
+    going on to the right page when it doesn't fit at a readable size. Credits and samples are
+    wrapped in full; only a list too long for both pages has them shortened, or as a last resort left out.
+    Returns (size, left items, right items, number width, length width)."""
+    tl = tl or TrackLayout()
+    base = _tracklist_items(ctx, discs, ctx.p.style.show_track_credits, tl=tl)
+    if not base:
+        return 0, [], [], 0, 0
+
+    def widths(s):
+        return (max([stringWidth(i.num, ctx.reg, s) for i in base if i.kind == "track"] or [0]),
+                max([stringWidth(i.dur, ctx.reg, s) for i in base if i.dur] or [0]))
+
+    def groups(s, most=None):
+        """The items by track, so a page never ends between a track and its credits."""
+        num_w, _ = widths(s)
+        fs, cw = s * 0.76, w - _num_indent(num_w, s)
+        out, head = [], []
+        for it in base:
+            if it.kind == "header":
+                head = [it]
+            elif it.kind == "track":
+                out.append(head + [it])
+                head = []
+            elif most != 0:
+                lines = simpleSplit(it.text, ctx.ital, fs, cw) or [it.text]
+                if most and len(lines) > most:
+                    lines = lines[:most - 1] + [ellipsize(" ".join(lines[most - 1:]), ctx.ital, fs, cw)]
+                out[-1] += [_Item("credit", ln) for ln in lines]
+        return out + ([head] if head else [])
+
+    def titles_fit(s):
+        num_w, dur_w = widths(s)
+        avail = w - _num_indent(num_w, s) - (dur_w + s * 0.8 if dur_w else 0)
+        return all(stringWidth(i.text, ctx.reg, s)
+                   + (stringWidth("  ", ctx.reg, s) + stringWidth(i.artist, ctx.ital, s * 0.88) if i.artist else 0)
+                   <= avail for i in base if i.kind == "track")
+
+    def split(s, most=None):
+        """(left, right, whether it all fits)"""
+        left, right, used, over = [], [], 0.0, 0.0
+        for g in groups(s, most):
+            gh = sum(_item_h(i, s) for i in g)
+            if not right and used + gh <= h_left:
+                left += g
+                used += gh
+            else:
+                right += g
+                over += gh
+        return left, right, over <= h_right
+
+    big = tl.size or 10.5
+    keep = min(SPILL_SIZE, big)
+    sizes = [big - 0.25 * k for k in range(int(max(0, big - 4.5) / 0.25) + 1)]     # down to 4.5
+    good = [s for s in sizes if s < keep or titles_fit(s)]
+    plan = next(((s, None) for s in good if s >= keep and not split(s)[1]), None) or \
+        next(((s, None) for s in good if split(s)[2]), None) or \
+        next(((s, n) for n in (6, 4, 3, 2, 1) for s in sizes if s >= 5 and split(s, n)[2]), None) or \
+        next(((s, 0) for s in sizes + [4.25, 4.0, 3.75] if split(s, 0)[2]), (3.5, 0))   # titles only
+    left, right, _ = split(*plan)
+    return (plan[0], left, right, *widths(plan[0]))
 
 
 def draw_paragraphs(c: Canvas, ctx: Ctx, lines: list[str], x, y_top, w, h,
@@ -626,9 +889,163 @@ def _art_background(c: Canvas, ctx: Ctx, image, x, y, w, h, edges, dim):
     if not image:
         return
     bx, by, bw, bh = _bleed_box(ctx, x, y, w, h, edges)
-    if draw_image_cover(c, image, bx, by, bw, bh):
-        c.setFillColor(ctx.veil(dim))
+    rec = draw_image_cover(c, image, bx, by, bw, bh)
+    if rec:
+        rec["veil"] = ctx.veil(dim)
+        c.setFillColor(rec["veil"])
         c.rect(bx, by, bw, bh, stroke=0, fill=1)
+
+
+# ------------------------------------------------------------------ patch effects
+# frosted: a box of blurred art, tinted with the effect colour
+# blur:    the art blurred behind the text, fading out at the edges
+# scrim:   a soft-edged shade of the effect colour
+# Each is one image (page coordinates, PATCH_RES pixels per mm) with a soft mask.
+
+PATCH_RES = 10.0         # pixels per mm
+# At strength k (0..1, Style.effect_strength; 0.5 is the default look):
+FROST_TINT = 0.9         # x k: the effect colour's share of a frosted box
+SCRIM_ALPHA = 1.24       # x k: a scrim's strength at its middle (at most 1)
+BLUR_MM = {"frosted": 4.0, "blur": 5.2}   # x k: blur radius, mm
+
+
+def _affine_to(m, rect, im_size, x0, y1, res):
+    """PIL AFFINE data taking a patch pixel (i, j) (patch top-left at page (x0, y1), res
+    px/pt) to a pixel of an image drawn into rect (x, y, w, h) under the matrix m."""
+    a, b, cc, d, e, f = m
+    det = a * d - b * cc or 1.0
+    x, y, w, h = rect
+    iw, ih = im_size
+
+    def uv(i, j):
+        px, py = x0 + i / res - e, y1 - j / res - f
+        lx, ly = (d * px - cc * py) / det, (-b * px + a * py) / det
+        return (lx - x) * iw / w, (y + h - ly) * ih / h
+    u0, v0 = uv(0, 0)
+    u1, v1 = uv(1, 0)
+    u2, v2 = uv(0, 1)
+    return (u1 - u0, u2 - u0, u0, v1 - v0, v2 - v0, v0)
+
+
+def _art_under(c: Canvas, x0, y1, size, res, blur_px):
+    """The page's art (with its veil) under a patch, blurred: (RGB image, coverage L)."""
+    W, H = size
+    rgb = Image.new("RGB", size, (0, 0, 0))
+    cov = Image.new("L", size, 0)
+    for rec in c._dd_bgs or []:
+        data = _affine_to(rec["m"], rec["rect"], rec["im"].size, x0, y1, res)
+        part = rec["im"].transform(size, Image.AFFINE, data, Image.BILINEAR, fillcolor=(0, 0, 0))
+        mask = Image.new("L", rec["im"].size, 255).transform(size, Image.AFFINE, data, Image.BILINEAR)
+        if mask.getbbox() is None:
+            continue
+        v = rec.get("veil")
+        if v is not None and v.alpha > 0:
+            shade = Image.new("RGB", size, tuple(round(ch * 255) for ch in (v.red, v.green, v.blue)))
+            part = Image.blend(part, shade, v.alpha)
+        rgb.paste(part, (0, 0), mask)
+        cov.paste(255, (0, 0), mask)
+    if cov.getbbox() is None:
+        return None, cov
+    # blur premultiplied by coverage, then divide it back out, so the art's own
+    # edge doesn't smear black into the patch
+    k = ImageFilter.GaussianBlur(blur_px)
+    pm = ImageChops.multiply(rgb, Image.merge("RGB", (cov,) * 3)).filter(k)
+    cb = cov.filter(k)
+    bands = [ImageMath.lambda_eval(lambda a: a["p"] * 255.0 / (a["c"] + 0.5),
+                                   p=band.convert("F"), c=cb.convert("F")).convert("L")
+             for band in pm.split()]
+    return Image.merge("RGB", bands), cov
+
+
+def _draw_patch(c: Canvas, fx, size, boxes, arcs):
+    """Draw a frosted, blur or scrim patch (fx = (effect, colour, square corners, strength))
+    behind text of the given size (page points) covering boxes (x0, y0, x1, y1) and
+    curved bands (cx, cy, radius, thickness, a0, a1): all in page points."""
+    effect, ecol, square, k = fx
+    if not boxes and not arcs or k <= 0:
+        return
+    ecol = ecol or Color(0, 0, 0)
+    pad = size * {"frosted": BOX_PAD, "blur": 0.9, "scrim": 1.1}[effect]
+    feather = 0 if effect == "frosted" else pad * 0.55
+    if boxes:
+        bx0, by0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
+        bx1, by1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
+        if effect == "frosted":   # the same padding as the box effect
+            bx0, bx1, by0, by1 = bx0 - pad, bx1 + pad, by0 - pad * 0.6, by1 + pad * 0.6
+        else:
+            bx0, bx1, by0, by1 = bx0 - pad * 0.45, bx1 + pad * 0.45, by0 - pad * 0.45, by1 + pad * 0.45
+    pts = [(bx0, by0), (bx1, by1)] if boxes else []
+    for cx, cy, r, th, a0, a1 in arcs:
+        th = th + (pad * 1.2 if effect == "frosted" else pad * 0.9)
+        for k in range(33):
+            t = a0 + (a1 - a0) * k / 32
+            for rr in (r - th / 2, r + th / 2):
+                pts.append((cx + rr * math.cos(t), cy + rr * math.sin(t)))
+    edge = feather * 1.6 + 1
+    X0, X1 = min(q[0] for q in pts) - edge, max(q[0] for q in pts) + edge
+    Y0, Y1 = min(q[1] for q in pts) - edge, max(q[1] for q in pts) + edge
+    res = PATCH_RES / mm
+    W, H = max(1, round((X1 - X0) * res)), max(1, round((Y1 - Y0) * res))
+    X1, Y0 = X0 + W / res, Y1 - H / res
+
+    # the shape, drawn 3x and shrunk so a frosted box's edge is smooth
+    ss = 3
+    mask = Image.new("L", (W * ss, H * ss), 0)
+    dr = ImageDraw.Draw(mask)
+    to = lambda px, py: ((px - X0) * res * ss, (Y1 - py) * res * ss)
+    if boxes:
+        (ux0, uy0), (ux1, uy1) = to(bx0, by1), to(bx1, by0)
+        radius = 0 if (square and effect == "frosted") else min(pad * 0.9 * res * ss, (uy1 - uy0) / 2)
+        dr.rounded_rectangle((ux0, uy0, ux1, uy1), radius=radius, fill=255)
+    for cx, cy, r, th, a0, a1 in arcs:
+        th = th + (pad * 1.2 if effect == "frosted" else pad * 0.9)
+        ux, uy = to(cx, cy)
+        ro, w_px = (r + th / 2) * res * ss, th * res * ss
+        ext = pad / r if square else 0.0
+        lo, hi = a0 - ext, a1 + ext
+        dr.arc((ux - ro, uy - ro, ux + ro, uy + ro), -math.degrees(hi), -math.degrees(lo),
+               fill=255, width=max(1, round(w_px)))
+        if not square:   # round ends
+            for t in (lo, hi):
+                ex, ey = to(cx + r * math.cos(t), cy + r * math.sin(t))
+                dr.ellipse((ex - w_px / 2, ey - w_px / 2, ex + w_px / 2, ey + w_px / 2), fill=255)
+    mask = mask.resize((W, H), Image.LANCZOS)
+    if feather:
+        mask = mask.filter(ImageFilter.GaussianBlur(feather * res * 0.6))
+
+    tint = tuple(round(ch * 255) for ch in (ecol.red, ecol.green, ecol.blue))
+    if effect == "scrim":
+        rgb = Image.new("RGB", (W, H), tint)
+        alpha = mask.point(lambda v: round(v * min(1.0, SCRIM_ALPHA * k)))
+    else:
+        art, cov = _art_under(c, X0, Y1, (W, H), res, BLUR_MM[effect] * k * PATCH_RES)
+        if effect == "blur":
+            if art is None:
+                return   # nothing under it to blur
+            rgb, alpha = art, ImageChops.multiply(mask, cov)
+        else:   # frosted: tint over the blurred art, or just the tint where there's none
+            t = min(1.0, FROST_TINT * k)
+            if art is None:
+                rgb = Image.new("RGB", (W, H), tint)
+                alpha = mask.point(lambda v: round(v * t))
+            else:
+                # out = tint * t + art * cov * (1 - t), over alpha t + cov * (1 - t)
+                cov_f = cov.point(lambda v: round(v * (1 - t)))
+                a_out = cov_f.point(lambda v: round(255 * t + v))
+                art_share = ImageMath.lambda_eval(lambda a: a["cf"] * 255.0 / (a["ao"] + 0.01),
+                                                  cf=cov_f.convert("F"), ao=a_out.convert("F"))
+                mixed = Image.composite(art, Image.new("RGB", (W, H), tint), art_share.convert("L"))
+                rgb, alpha = mixed, ImageChops.multiply(mask, a_out)
+    if alpha.getbbox() is None:
+        return
+    im = rgb.convert("RGBA")
+    im.putalpha(alpha)
+    c.saveState()
+    a, b, cc, d, e, f = c._currentMatrix   # back to page coordinates
+    det = a * d - b * cc or 1.0
+    c.transform(d / det, -b / det, -cc / det, a / det, (cc * f - d * e) / det, (b * e - a * f) / det)
+    c.drawImage(ImageReader(im), X0, Y0, X1 - X0, Y1 - Y0, mask="auto")
+    c.restoreState()
 
 
 def _fill_bg(c: Canvas, ctx: Ctx, w, h, image=""):
@@ -655,6 +1072,16 @@ def _footer_line(p: Project) -> str:
 # ------------------------------------------------------------------ panels
 # Each panel function draws in a box (x, y, w, h) in points within the piece.
 
+def _full_width_bar(c: Canvas, el: _El, x, bx, bw, y0, y1, color):
+    """The bar behind a title: always from bx to bx + bw, so moving or resizing its element
+    (which scales from x) only changes its height and how high it sits."""
+    k = el.es.scale or 1
+    x0 = x + (bx - el.es.dx * mm - x) / k
+    c.setFillColor(el.color(color))
+    c.rect(x0, y0, bw / k, y1 - y0, stroke=0, fill=1)
+    c.dd_box(x0, y0, bw / k, y1 - y0)
+
+
 def panel_front(c: Canvas, ctx: Ctx, x, y, w, h, bleed_edges=(True, True, True, True)):
     """Front cover. bleed_edges = (left, bottom, right, top) extend art into bleed."""
     p = ctx.p
@@ -666,7 +1093,10 @@ def panel_front(c: Canvas, ctx: Ctx, x, y, w, h, bleed_edges=(True, True, True, 
     c.setFillColor(ctx.bg)
     c.rect(bx, by, bw, bh, stroke=0, fill=1)
     fade = None
-    if p.style.title_on_front:
+    scope = getattr(c, "_dd_scope", "")
+    bar_id = f"{scope}/front.title_bar" if scope else "front.title_bar"
+    bar = p.style.title_bar and not p.style.element(bar_id).hidden
+    if p.style.title_on_front and not bar:      # the bar does the fade's job
         bgc = ctx.bg
         rgb = (int(bgc.red * 255), int(bgc.green * 255), int(bgc.blue * 255))
         fade = (rgb, min(0.88, p.style.image_dim + 0.4), (34 * mm + (y - by)) / bh, 0)
@@ -706,11 +1136,16 @@ def panel_front(c: Canvas, ctx: Ctx, x, y, w, h, bleed_edges=(True, True, True, 
     if p.style.title_on_front:
         tw = w - 2 * m
         ts = fit_size(p.title, ctx.bold, 20, tw, 9)
+        as_ = fit_size(p.artist, ctx.reg, 11, tw, 7)
+        if p.style.title_bar:
+            y0 = (y + m - as_ * 0.22 if p.artist else y + m + 6 * mm - ts * 0.22) - 3 * mm
+            y1 = (y + m + 6 * mm + ts * 0.76 if p.title else y + m + as_ * 0.76) + 3 * mm
+            with element(c, ctx, "front.title_bar", x, (y0 + y1) / 2) as el:
+                _full_width_bar(c, el, x, bx, bw, y0, y1, _col(p.style.title_bar_color or p.style.background))
         with element(c, ctx, "front.title", x + m, y + m + 6 * mm):
             c.setFillColor(ctx.fg)
             c.setFont(ctx.bold, ts)
             c.drawString(x + m, y + m + 6 * mm, p.title)
-        as_ = fit_size(p.artist, ctx.reg, 11, tw, 7)
         with element(c, ctx, "front.artist", x + m, y + m):
             c.setFillColor(ctx.accent)
             c.setFont(ctx.reg, as_)
@@ -718,9 +1153,14 @@ def panel_front(c: Canvas, ctx: Ctx, x, y, w, h, bleed_edges=(True, True, True, 
 
 
 def panel_back_info(c: Canvas, ctx: Ctx, x, y, w, h, image="", tracklist=True,
-                    credits=False, header=True, edges=(True, True, True, True)):
-    """A back-of-case style panel: header, track list, footer."""
+                    credits=False, header=True, edges=(True, True, True, True), spill=None, details=None):
+    """A back-of-case style panel: header, track list, footer. details: credits and samples
+    under each track (None: as the style says, unless the album's *credits* are here). spill (the height free on the
+    facing page): lay the tracks out over both pages, and return what goes on that one,
+    for panel_credits."""
     p = ctx.p
+    if details is None:
+        details = p.style.show_track_credits and not credits
     m = 7 * mm
     _art_background(c, ctx, image, x, y, w, h, edges, max(p.style.image_dim, 0.55))
     top = y + h - m
@@ -758,29 +1198,71 @@ def panel_back_info(c: Canvas, ctx: Ctx, x, y, w, h, image="", tracklist=True,
             draw_paragraphs(c, ctx, p.credits, x + m, bottom + ch, w - 2 * m, ch,
                             max_size=6.5, min_size=4.5, color=ctx.muted, leading=1.25)
         bottom += ch + 2 * mm
+    tl = _track_layout(c, ctx)
+    if tracklist and spill is not None and tl.columns < 2:      # columns of its own: all on this page
+        size, left, right, num_w, dur_w = booklet_tracks(ctx, p.discs, w - 2 * m, top - bottom, spill, tl)
+        if left:
+            down = 0
+            if tl.align == "middle" and not right:
+                down = max(0, top - bottom - sum(_item_h(i, size) for i in left)) / 2
+            with element(c, ctx, "back.tracklist", x + m, top):
+                _draw_track_column(c, ctx, left, x + m, top - down, w - 2 * m, top - bottom, size, num_w, dur_w)
+        return (size, right, num_w, dur_w) if right else None
     if tracklist:
         with element(c, ctx, "back.tracklist", x + m, top):
             draw_tracklist(c, ctx, p.discs, x + m, top, w - 2 * m, top - bottom,
-                           with_credits=not credits)
+                           with_credits=details)
 
 
-def panel_credits(c: Canvas, ctx: Ctx, x, y, w, h, image="", edges=(False, True, True, True)):
-    """Booklet panel with album credits and liner notes."""
+SPILL_M = 7 * mm        # the right page's margin when tracks go on there: the left page's
+
+
+def _credits_height(ctx: Ctx, w, size) -> tuple[float, float]:
+    """(credits, notes) heights on the booklet's right page at text size *size*, headings included."""
+    def need(lines):
+        n = sum(len(simpleSplit(ln, ctx.reg, size, w)) if ln.strip() else 1 for ln in lines)
+        return n * size * 1.35 + 9 * 1.8 + 5 * mm if n else 0.0
+    return need(ctx.p.credits), need(ctx.p.notes.splitlines())
+
+
+def spill_height(ctx: Ctx, w, h) -> float:
+    """How much of the booklet's right page the track list may take, leaving room for the
+    credits and notes: at a comfortable size if they're short, else at least legibly."""
+    tw, avail = w - 2 * SPILL_M, h - 2 * SPILL_M
+    need = sum(_credits_height(ctx, tw, 7))
+    if need > avail * 0.5:
+        need = min(avail * 0.85, max(avail * 0.5, sum(_credits_height(ctx, tw, 4.75))))
+    return avail - need
+
+
+def panel_credits(c: Canvas, ctx: Ctx, x, y, w, h, image="", edges=(False, True, True, True), tracks=None):
+    """Booklet panel with album credits and liner notes, under the rest of the track list
+    if it goes on here (*tracks*, from panel_back_info)."""
     p = ctx.p
-    m = 9 * mm
+    m = SPILL_M if tracks else 9 * mm
     _art_background(c, ctx, image, x, y, w, h, edges, max(p.style.image_dim, 0.6))
     top = y + h - m
-    lines_avail = h - 2 * m
+    if tracks:
+        size, items, num_w, dur_w = tracks
+        used = sum(_item_h(i, size) for i in items)
+        with element(c, ctx, "back.tracklist", x + m, top):
+            _draw_track_column(c, ctx, items, x + m, top, w - 2 * m, top - (y + m), size, num_w, dur_w)
+        top -= used + 5 * mm
+    lines_avail = top - (y + m)
     if p.credits:
         with element(c, ctx, "notes.credits_head", x + m, top - 9):
             c.setFillColor(ctx.accent)
             c.setFont(ctx.bold, 9)
             c.drawString(x + m, top - 9, "CREDITS")
         top -= 9 * 1.8
-        share = 0.55 if p.notes else 1.0
+        room = lines_avail * (0.55 if p.notes else 1.0) - 16
+        if tracks and p.notes:      # less room: what the credits need at the largest size both fit at
+            fit = next((s for s in (8 - 0.25 * k for k in range(15))
+                        if sum(_credits_height(ctx, w - 2 * m, s)) <= lines_avail), 4.5)
+            room = _credits_height(ctx, w - 2 * m, fit)[0] - 9 * 1.8 - 5 * mm + 0.1
         with element(c, ctx, "notes.credits", x + m, top):
             used = draw_paragraphs(c, ctx, p.credits, x + m, top, w - 2 * m,
-                                   lines_avail * share - 16, max_size=8, min_size=4.5, leading=1.35)
+                                   room, max_size=8, min_size=4.5, leading=1.35)
         top -= used + 5 * mm
     if p.notes:
         with element(c, ctx, "notes.notes_head", x + m, top - 9):
@@ -791,7 +1273,7 @@ def panel_credits(c: Canvas, ctx: Ctx, x, y, w, h, image="", edges=(False, True,
         with element(c, ctx, "notes.notes", x + m, top):
             draw_paragraphs(c, ctx, p.notes.splitlines(), x + m, top, w - 2 * m, top - (y + m),
                             max_size=8, min_size=4.5, leading=1.35)
-    if not p.credits and not p.notes:
+    if not p.credits and not p.notes and not tracks:
         with element(c, ctx, "notes.placeholder", x + w / 2, y + h / 2):
             c.setFillColor(ctx.muted)
             c.setFont(ctx.ital, 9)
@@ -996,10 +1478,11 @@ def piece_booklet_inside(ctx):
     def draw(c):
         p = ctx.p
         _fill_bg(c, ctx, 2 * FRONT_W * mm, FRONT_H * mm)
-        panel_back_info(c, ctx, 0, 0, FRONT_W * mm, FRONT_H * mm, tracklist=True,
-                        edges=(True, True, False, True))
+        tracks = panel_back_info(c, ctx, 0, 0, FRONT_W * mm, FRONT_H * mm, tracklist=True,
+                                 edges=(True, True, False, True),
+                                 spill=spill_height(ctx, FRONT_W * mm, FRONT_H * mm))
         panel_credits(c, ctx, FRONT_W * mm, 0, FRONT_W * mm, FRONT_H * mm,
-                      image=p.images.inside)
+                      image=p.images.inside, tracks=tracks)
     return Piece("standard_front", "Standard case booklet - INSIDE (print on the back of the OUTSIDE page)",
                  2 * FRONT_W, FRONT_H, draw, folds=(FRONT_W,), side2=True,
                  scope="booklet_in")
@@ -1011,7 +1494,7 @@ def piece_tray(ctx):
         W, H, S = TRAY_W * mm, TRAY_H * mm, TRAY_SPINE * mm
         _fill_bg(c, ctx, W, H)
         panel_back_info(c, ctx, S, 0, W - 2 * S, H, image=p.images.back,
-                        credits=not p.style.show_track_credits and bool(p.credits),
+                        credits=p.style.tray_credits and bool(p.credits), details=p.style.tray_track_credits,
                         edges=(False, True, False, True))
         _spine(c, ctx, 0, 0, S, H, 90, "left")
         _spine(c, ctx, W - S, 0, S, H, -90, "right")
@@ -1391,6 +1874,10 @@ def _arc_text(c: Canvas, text, font, size, cx, cy, radius, top=True):
     c.setFont(font, size)
     effect, ecol = c._effect()
     start = math.pi / 2 + total / 2 if top else -math.pi / 2 - total / 2
+    if effect in PATCH_EFFECTS:
+        mid = radius + size * 0.24 if top else radius - size * 0.24   # the letters' middle
+        a0, a1 = (start - total, start) if top else (start, start + total)
+        c._patch_text(effect, ecol, size, arc=(cx, cy, mid, size * 0.98, a0, a1))
     if effect == "box":   # one band along the arc, under the letters
         pad = size * BOX_PAD
         mid = radius + size * 0.24 if top else radius - size * 0.24   # the letters' middle
@@ -1446,12 +1933,8 @@ def draw_disc_label(c: Canvas, ctx: Ctx, disc: Disc, cx, cy,
     c.setFillColor(ctx.bg)
     c.rect(cx - Rb, cy - Rb, 2 * Rb, 2 * Rb, stroke=0, fill=1)
     img = p.images.disc or p.images.front
-    if img and draw_image_cover(c, img, cx - Rb, cy - Rb, 2 * Rb, 2 * Rb):
-        dim = p.style.image_dim
-        if not p.images.disc:
-            dim = max(dim, 0.3)
-        c.setFillColor(ctx.veil(dim))
-        c.rect(cx - Rb, cy - Rb, 2 * Rb, 2 * Rb, stroke=0, fill=1)
+    if img:         # as bright as on the cover: no darkening
+        draw_image_cover(c, img, cx - Rb, cy - Rb, 2 * Rb, 2 * Rb)
     scope, frame = getattr(c, "_dd_scope", ""), getattr(c, "_dd_frame", None)
     c._dd_scope, c._dd_frame = "disc", c._currentMatrix
     try:
@@ -1461,36 +1944,128 @@ def draw_disc_label(c: Canvas, ctx: Ctx, disc: Disc, cx, cy,
     c.restoreState()
 
 
+def _rounded_arc(c: Canvas, cx, cy, r0, r1, at, sweep, corner):
+    """The path of a ring segment from r0 to r1, *sweep* degrees centred on *at*, its four
+    corners rounded with radius *corner* (at most what fits). It never goes past the sweep."""
+    half = math.radians(sweep) / 2
+    s = math.sin(min(half, math.pi / 2))
+    k = min(corner, (r1 - r0) / 2, r0 * s / (1 - s) if s < 1 else corner)
+    out, inn = math.asin(k / (r1 - k)), math.asin(k / (r0 + k))     # how far in the corners' centres are
+    mid = math.radians(at)
+    pts = []
+
+    def arc(x, y, r, a0, a1):
+        n = max(2, int(abs(a1 - a0) / math.radians(1 if r > r0 / 2 else 6)))
+        pts.extend((x + r * math.cos(a0 + (a1 - a0) * i / n), y + r * math.sin(a0 + (a1 - a0) * i / n))
+                   for i in range(n + 1))
+
+    def corner_at(radius, a):
+        return cx + radius * math.cos(a), cy + radius * math.sin(a)
+    q = math.pi / 2
+    lo, hi = mid - half, mid + half
+    arc(cx, cy, r1, lo + out, hi - out)
+    arc(*corner_at(r1 - k, hi - out), k, hi - out, hi + q)
+    arc(*corner_at(r0 + k, hi - inn), k, hi + q, hi - inn + 2 * q)
+    arc(cx, cy, r0, hi - inn, lo + inn)
+    arc(*corner_at(r0 + k, lo + inn), k, lo + inn - 2 * q, lo - q)
+    arc(*corner_at(r1 - k, lo + out), k, lo - q, lo + out)
+    path = c.beginPath()
+    path.moveTo(*pts[0])
+    for pt in pts[1:]:
+        path.lineTo(*pt)
+    path.close()
+    return path
+
+
+def _ring_arc(c: Canvas, el: _El, cx, cy, radius, width, at, sweep, color, corner=0.0):
+    """A ring round (cx, cy), or *sweep* degrees of one centred on the angle *at* (90 = top)."""
+    c.saveState()
+    c.setStrokeColor(color)
+    c.setLineWidth(width)
+    c.setLineCap(0)
+    if sweep >= 360:
+        c.circle(cx, cy, radius, stroke=1, fill=0)
+    elif corner > 0:
+        c.setFillColor(color)
+        c.drawPath(_rounded_arc(c, cx, cy, max(0.01, radius - width / 2), radius + width / 2, at, sweep, corner),
+                   stroke=0, fill=1)
+    else:
+        path = c.beginPath()
+        path.arc(cx - radius, cy - radius, cx + radius, cy + radius, at - sweep / 2, sweep)
+        c.drawPath(path, stroke=1, fill=0)
+    c.restoreState()
+    r0, r1 = max(0.0, radius - width / 2), radius + width / 2
+    n = max(2, int(sweep / 5))
+    for i in range(n + 1):
+        a = math.radians(at - sweep / 2 + sweep * i / n)
+        for r in (r0, r1):
+            c.dd_box(cx + r * math.cos(a), cy + r * math.sin(a), 0, 0)
+    m = c._currentMatrix
+    k = math.hypot(m[0], m[1])
+    el.ring = (m[0] * cx + m[2] * cy + m[4], m[1] * cx + m[3] * cy + m[5], r0 * k, r1 * k)
+
+
 def _disc_elements(c: Canvas, ctx: Ctx, disc: Disc, cx, cy, R, r_hole):
     p = ctx.p
     if p.style.disc_hub_ring:   # accent ring around the hub
-        rr = r_hole + 3 * mm
+        lw = max(0.1, p.style.disc_ring_mm) * mm
+        rr = r_hole + 2.85 * mm + lw / 2        # a wider ring grows outwards
         with element(c, ctx, "ring", cx, cy) as el:
-            c.setStrokeColor(el.color(ctx.accent))
-            c.setLineWidth(0.8)
-            c.circle(cx, cy, rr, stroke=1, fill=0)
-            c.dd_box(cx - rr, cy - rr, 2 * rr, 2 * rr)
+            _ring_arc(c, el, cx, cy, rr, lw, 90, 360, el.color(ctx.accent))
 
     multi = p.multi_disc
     if p.style.disc_text_curved:
-        with element(c, ctx, "title", cx, cy + R - 10 * mm):
+        title, artist = p.title or "", (p.artist or "").upper()
+        # how much further in than the usual 8.3 mm, short of the hub
+        inset = min(max(p.style.disc_text_mm, 3.5) * mm, R - r_hole - 5 * mm) - 8.3 * mm
+        rt, ra = R - 10 * mm - inset, R - 6 * mm - inset        # the lines' baselines
+        if p.style.disc_bar:
+            # both arcs lie on one circle, and each line runs along the middle of its arc
+            mid, lw = R - 8.3 * mm - inset, max(0.5, p.style.disc_arc_mm) * mm
+            col = _col(p.style.disc_bar_color or "#000000")
+
+            def half_caps(text, font, size):        # _arc_text shrinks a long line to 150 degrees
+                return size * min(1.0, math.radians(150) * mid / (stringWidth(text, font, size) or 1)) * 0.365
+            rt, ra = mid - half_caps(title, ctx.bold, 13), mid + half_caps(artist, ctx.reg, 9.5)
+            # two halves join into one ring, so there are no ends to round
+            corner = 0 if min(p.style.disc_arc_top, p.style.disc_arc_bottom) >= 180 else p.style.disc_arc_radius * mm
+            for name, at, deg in (("arc_top", 90, p.style.disc_arc_top), ("arc_bottom", 270, p.style.disc_arc_bottom)):
+                deg = min(max(deg, 0.0), 180.0)
+                if deg > 0:
+                    with element(c, ctx, name, cx, cy) as el:
+                        # a hair over at 180, so no seam shows where the two meet
+                        _ring_arc(c, el, cx, cy, mid, lw, at, 180.4 if deg == 180 and not corner else deg,
+                                  el.color(col), corner)
+        with element(c, ctx, "title", cx, cy + rt):
             c.setFillColor(ctx.fg)
-            _arc_text(c, p.title or "", ctx.bold, 13, cx, cy, R - 10 * mm, top=True)
-        with element(c, ctx, "artist", cx, cy - R + 6 * mm):
+            _arc_text(c, title, ctx.bold, 13, cx, cy, rt, top=True)
+        with element(c, ctx, "artist", cx, cy - ra):
             c.setFillColor(ctx.accent)
-            _arc_text(c, (p.artist or "").upper(), ctx.reg, 9.5, cx, cy, R - 6 * mm, top=False)
+            _arc_text(c, artist, ctx.reg, 9.5, cx, cy, ra, top=False)
     else:
-        tw = 2 * math.sqrt(R ** 2 - (r_hole + 16 * mm) ** 2)
-        s = fit_size(p.title, ctx.bold, 13, tw * 0.9)
-        with element(c, ctx, "title", cx, cy + r_hole + 11 * mm):
+        # near the top of the disc, each line as wide as the disc is there
+        ty, ay = cy + R - 14 * mm, cy + R - 19.5 * mm
+
+        def room(top):
+            return 1.84 * math.sqrt(max(0.0, R ** 2 - (top - cy) ** 2))
+        ts = fit_size(p.title, ctx.bold, 13, room(ty + 13 * 0.76))
+        as_ = fit_size(p.artist, ctx.reg, 9.5, room(ay + 9.5 * 0.76))
+        if p.style.disc_bar and (p.title or p.artist):
+            mid = ((ay - as_ * 0.22 if p.artist else ty - ts * 0.22)
+                   + (ty + ts * 0.76 if p.title else ay + as_ * 0.76)) / 2      # the text's middle
+            half = max(0.5, p.style.disc_bar_mm) / 2 * mm
+            y0, y1 = mid - half, mid + half
+            with element(c, ctx, "text_bar", cx, (y0 + y1) / 2) as el:
+                _full_width_bar(c, el, cx, cx - R - 2 * mm, 2 * R + 4 * mm, y0, y1,
+                                _col(p.style.disc_bar_color or "#000000"))
+        with element(c, ctx, "title", cx, ty):
             c.setFillColor(ctx.fg)
-            c.setFont(ctx.bold, s)
-            c.drawCentredString(cx, cy + r_hole + 11 * mm, p.title)
-        s = fit_size(p.artist, ctx.reg, 9.5, tw * 0.9)
-        with element(c, ctx, "artist", cx, cy + r_hole + 5 * mm):
+            c.setFont(ctx.bold, ts)
+            c.drawCentredString(cx, ty, p.title)
+        with element(c, ctx, "artist", cx, ay):
             c.setFillColor(ctx.accent)
-            c.setFont(ctx.reg, s)
-            c.drawCentredString(cx, cy + r_hole + 5 * mm, p.artist)
+            c.setFont(ctx.reg, as_)
+            c.drawCentredString(cx, ay, p.artist)
 
     if multi:   # disc number beside the hub (no year or running time on the label)
         with element(c, ctx, "number", cx - r_hole - 5 * mm, cy):
@@ -1513,12 +2088,16 @@ def _disc_elements(c: Canvas, ctx: Ctx, disc: Disc, cx, cy, R, r_hole):
                            with_credits=False, headers=False)
 
 
-def label_slots(ctxs: list[Ctx]) -> list[list[tuple[Ctx, Disc]]]:
-    """Discs of every album in order, two per Avery sheet; a lone last label
-    is repeated so the sheet isn't half wasted."""
+def label_slots(ctxs: list[Ctx]) -> list[list[tuple[Ctx, Disc] | None]]:
+    """Discs of every album in order, two per Avery sheet (None: left empty). The first goes
+    at Output.label_position, so a sheet with one label used can be printed again; 0 starts
+    at the top and repeats a lone last label so both are used."""
     slots = [(cx, d) for cx in ctxs for d in (cx.p.discs or [Disc()])]
+    pos = ctxs[0].p.output.label_position
+    if pos == 2:
+        slots.insert(0, None)
     if len(slots) % 2:
-        slots.append(slots[-1])
+        slots.append(slots[-1] if pos == 0 else None)
     return [slots[i:i + 2] for i in range(0, len(slots), 2)]
 
 
@@ -1530,9 +2109,10 @@ def layout_disc_labels(c: Canvas, ctxs, outline=False, copies=None):
     for _ in range(max(1, out.label_copies if copies is None else copies)):
         for sheet in label_slots(ctxs):
             c.setPageSize((pw * mm, ph * mm))
-            for (cx_, disc), (x, y_top) in zip(sheet, AVERY_CENTERS):
+            for label, (x, y_top) in zip(sheet, AVERY_CENTERS):
                 cx, cy = (x + ox) * mm, (ph - y_top - oy) * mm
-                draw_disc_label(c, cx_, disc, cx, cy)
+                if label:
+                    draw_disc_label(c, *label, cx, cy)
                 if outline:
                     _label_outline(c, cx, cy)
             c._dd_page_label = "Disc labels (Avery 8692)"
@@ -1603,6 +2183,7 @@ def layout_disc_prints(c: Canvas, ctxs, outline=False, copies=None):
             c.showPage()
 
 
+@one_at_a_time
 def disc_test_page(path_or_buf, out):
     """Alignment test for the disc tray: rings at the printable outer and
     inner diameters, a cross through the centre, 1 mm ticks along it, and a
@@ -1642,7 +2223,7 @@ def disc_test_page(path_or_buf, out):
     c.save()
 
 
-def disc_tone_lut(strength: float) -> list[int]:
+def disc_tone_lut(strength: float, response=DISC_RESPONSE) -> list[int]:
     """A 768-entry RGB table that pre-compensates the disc's response
     (DISC_RESPONSE): above DISC_TONE_KNEE the print is aimed at the design
     value itself; below it the aim eases down to the disc's floor, so the
@@ -1650,7 +2231,7 @@ def disc_tone_lut(strength: float) -> list[int]:
     *strength* 0..1 blends from no change to the full correction."""
     strength = min(max(strength, 0.0), 1.0)
     lut = []
-    for floor, gamma in DISC_RESPONSE:
+    for floor, gamma in response:
         k = DISC_TONE_KNEE
         p = k / (k - floor)               # slope 1 at the knee
         for v in range(256):
@@ -1661,12 +2242,49 @@ def disc_tone_lut(strength: float) -> list[int]:
     return lut
 
 
-def _tone_corrected(pdf_bytes: bytes, out, strength: float, title: str, ring=None):
+def disc_preview_lut(strength: float, response) -> list[int]:
+    """How a design comes out on the disc with this much tone correction, as a 768-entry RGB
+    table for the screen. Full correction shows the design itself; less shows the lighter or
+    darker print it gives. Relative to the disc's own darkest tone, which shows as black
+    (on the disc that is a dark grey)."""
+    sent = disc_tone_lut(strength, response)
+    k, out = DISC_TONE_KNEE, []
+    for ch, (floor, gamma) in enumerate(response):
+        p = k / (k - floor)
+        for v in range(256):
+            y = floor + (255 - floor) * (sent[ch * 256 + v] / 255) ** gamma    # printed
+            if y < k:       # undo the easing of the shadows (see disc_tone_lut)
+                y = k * (max(0.0, y - floor) / (k - floor)) ** (1 / p)
+            out.append(int(round(min(255.0, y))))
+    return out
+
+
+def simulate_disc(img, out):
+    """A preview page of a printable disc (PIL RGB image) as the disc will look: its tone
+    correction and surface applied inside the printed ring."""
+    from PIL import Image, ImageDraw
+    response = DISC_RESPONSES.get(out.disc_media)
+    if response is None:
+        return img
+    outer, inner, ox, oy = disc_geometry(out)
+    k = img.width / DISC_PAGE
+    cx, cy = (DISC_PAGE / 2 + ox) * k, (DISC_PAGE / 2 + oy) * k
+    mask = Image.new("L", img.size, 0)
+    d = ImageDraw.Draw(mask)
+    for dia, v in ((outer, 255), (inner, 0)):
+        rad = dia / 2 * k
+        d.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), fill=v)
+    img.paste(img.point(disc_preview_lut(out.disc_tone, response)), (0, 0), mask)
+    return img
+
+
+def _tone_corrected(pdf_bytes: bytes, out, strength: float, title: str, ring=None,
+                    response=DISC_RESPONSE):
     """Rasterise each page and apply disc_tone_lut, as a new PDF of images.
     ring = (cx, cy, outer, inner) in points: paint only inside it, so JPEG
     ringing at the art's edge can't put faint ink on the rim or the hub."""
     import pypdfium2 as pdfium
-    lut = disc_tone_lut(strength)
+    lut = disc_tone_lut(strength, response)
     src = pdfium.PdfDocument(pdf_bytes)
     c = Canvas(out, pagesize=(DISC_PAGE * mm, DISC_PAGE * mm))
     c.setTitle(title)
@@ -1694,17 +2312,21 @@ def _tone_corrected(pdf_bytes: bytes, out, strength: float, title: str, ring=Non
     c.save()
 
 
+@one_at_a_time
 def render_disc_pdf(projects, out, outlines=False, tone: float | None = None,
                     hits: list | None = None, pages: list | None = None, copies: int | None = None):
     """One 120 x 120 mm page per disc, to print in the disc tray. tone
-    (0..1, default: the project's disc_tone) pre-compensates the disc's
-    light, flat print; the page is then sent as a 600 dpi image."""
+    (0..1, default: the project's disc_tone) pre-compensates how the
+    disc's surface prints (DISC_RESPONSES); the page is then sent as a 600 dpi image."""
     projs = _batch(projects)
     ctxs = [Ctx(p) for p in projs]
     for i, cx in enumerate(ctxs):
         cx.album = i
     title = "  +  ".join(_album_name(p) for p in projs) or "Printable disc"
     tone = projs[0].output.disc_tone if tone is None else tone
+    response = DISC_RESPONSES.get(projs[0].output.disc_media)
+    if response is None:   # a surface with no measured response: send the design as it is
+        tone = 0
     target = io.BytesIO() if tone > 0 else out
     c = Canvas(target, pagesize=(DISC_PAGE * mm, DISC_PAGE * mm))
     c.setTitle(title)
@@ -1719,9 +2341,10 @@ def render_disc_pdf(projects, out, outlines=False, tone: float | None = None,
         outer, inner, ox, oy = disc_geometry(projs[0].output)
         cx, cy = _disc_centre(ox, oy)
         _tone_corrected(target.getvalue(), out, tone, title,
-                        ring=(cx, cy, outer / 2 * mm, inner / 2 * mm))
+                        ring=(cx, cy, outer / 2 * mm, inner / 2 * mm), response=response)
 
 
+@one_at_a_time
 def calibration_page(path_or_buf, offset_x=0.0, offset_y=0.0):
     """A test sheet for Avery 8692: print on plain paper, hold it against a label
     sheet up to a light, and measure how far the circles are off."""
@@ -1758,6 +2381,7 @@ def calibration_page(path_or_buf, offset_x=0.0, offset_y=0.0):
     c.save()
 
 
+@one_at_a_time
 def duplex_test(path_or_buf, paper="letter", cards=False, pages: list | None = None):
     """Two pages for working out manual duplex (printers without an auto-duplexer).
     Print page 1, reload the sheet to print page 2 on its back, then check.
@@ -1834,6 +2458,7 @@ def _batch(projects) -> list[Project]:
     return out
 
 
+@one_at_a_time
 def render_pdf(projects, out, pieces: list[str] | None = None, outlines=False, log: list | None = None,
                cut_marks: bool | None = None, hits: list | None = None, labels: list | None = None,
                pages: list | None = None):
@@ -1906,6 +2531,7 @@ def job_pieces(proj: Project, job: str) -> list[str]:
     return ["disc_labels"] if job == "labels" else []
 
 
+@one_at_a_time
 def render_job(projects, job: str, out, hits: list | None = None, pages: list | None = None,
                preview: bool = False):
     """One print job as a PDF. *pages* collects each page's {"label", "side", "flip"}
@@ -1919,9 +2545,11 @@ def render_job(projects, job: str, out, hits: list | None = None, pages: list | 
     keys = job_pieces(projs[0], job) if job == "inserts" else ["disc_labels"]
     if job == "labels" and preview:
         keys = ["disc_labels"]
-    render_pdf(projs, out, pieces=keys, hits=hits, pages=pages)
+    # the preview outlines both label positions, so an empty one shows
+    render_pdf(projs, out, pieces=keys, hits=hits, pages=pages, outlines=preview and job == "labels")
 
 
+@one_at_a_time
 def render_job_preview(projects, job: str, page: int, hits: list | None = None,
                        pages: list | None = None) -> bytes:
     """A job for the preview: *hits* keeps the elements of its page *page* (1-based),
@@ -1934,6 +2562,7 @@ def render_job_preview(projects, job: str, page: int, hits: list | None = None,
     return buf.getvalue()
 
 
+@one_at_a_time
 def render_preview_pdf(proj: Project, key: str, batch: list[Project] | None = None,
                        hits: list | None = None, album: int = 0) -> bytes:
     """One piece on a page just big enough for it, or a whole sheet for the
@@ -2007,10 +2636,13 @@ def _render_preview(proj, key, batch, buf, canvas, ctx_of, album):
 
 
 def preview_keys(proj: Project, n_albums: int = 1) -> list[tuple[str, str]]:
-    """(key, label) pairs the GUI can preview."""
+    """(key, label) pairs the GUI can preview: what fits the chosen case and disc
+    (everything, where none was chosen)."""
     o = proj.output
     keys = []
-    if o.standard_front == "single":
+    if o.case_type == "slim":
+        pass
+    elif o.standard_front == "single":
         keys.append(("card_front", "Front card"))
         if o.single_back:
             keys.append(("card_back", "Card back"))
@@ -2020,10 +2652,14 @@ def preview_keys(proj: Project, n_albums: int = 1) -> list[tuple[str, str]]:
                 keys.append(("card_back_sheet", "Card back sheet (both albums)"))
     else:
         keys += [("booklet_outside", "Booklet outside"), ("booklet_inside", "Booklet inside")]
-    keys.append(("standard_tray", "Tray card"))
-    if o.tray_back:
-        keys.append(("tray_back", "Tray card inside"))
-    keys += [("slim", "Slim insert"),
-             ("disc_labels", "Disc labels (both albums)" if n_albums > 1 else "Disc labels"),
-             ("disc_print", "Printable disc")]
+    if o.case_type != "slim":
+        keys.append(("standard_tray", "Tray card"))
+        if o.tray_back:
+            keys.append(("tray_back", "Tray card inside"))
+    if o.case_type in ("", "slim"):
+        keys.append(("slim", "Slim insert"))
+    if o.disc_kind != "printed":
+        keys.append(("disc_labels", "Disc labels (both albums)" if n_albums > 1 else "Disc labels"))
+    if o.disc_kind != "label":
+        keys.append(("disc_print", "Printable disc"))
     return keys
