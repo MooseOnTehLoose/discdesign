@@ -107,6 +107,7 @@ class CutSheet:
     cuts: list[list[tuple[float, float]]] = field(default_factory=list)     # mm, y down
     creases: list[list[tuple[float, float]]] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+    crease_forces: list[int] = field(default_factory=list)  # per fold line (test sheet); else the setting
 
     @property
     def summary(self) -> str:
@@ -294,16 +295,20 @@ def build_job(sheet: CutSheet, st: CutSettings) -> list[Cmd]:
              Cmd(f"TB123,{_su(h)},{_su(w)},{max(0, _su(REG_INSET - REG_SEARCH_Y + sy))},{max(0, _su(REG_INSET - REG_SEARCH_X + sx))}",
                  reply=True, timeout=120, note="Finding the registration marks")]
     creases = sheet.creases if st.crease_mode != "off" else []
-    if creases and st.crease_mode == "emboss":
-        tool = _tool(st.crease_holder, st.crease_force, st.crease_speed, blade=False)
-        tool[0].note = "Creasing fold lines"
-        cmds += tool
-        for p in creases:
-            cmds += _path_cmds(p, ox, oy)
-    elif creases and st.crease_mode == "score":
-        cmds += _tool(1, st.crease_force, st.crease_speed, blade=True)
-        cmds.append(Cmd("TF1,1", note="Scoring fold lines"))
-        for p in creases:
+    forces = [sheet.crease_forces[i] if i < len(sheet.crease_forces) else st.crease_force
+              for i in range(len(creases))]
+    if creases and st.crease_mode in ("emboss", "score"):
+        emboss, last = st.crease_mode == "emboss", None
+        for p, f in zip(creases, forces):
+            if f != last:       # the tool again for each force (one force, outside the test sheet)
+                last = f
+                if emboss:
+                    cmds += _tool(st.crease_holder, f, st.crease_speed, blade=False)
+                else:
+                    cmds += _tool(1, f, st.crease_speed, blade=True)
+                    cmds.append(Cmd("TF1,1"))
+                what = "Creasing" if emboss else "Scoring"
+                cmds[-1].note = f"{what} fold lines" + (f" at force {f}" if len(set(forces)) > 1 else "")
             cmds += _path_cmds(p, ox, oy)
     elif creases and st.crease_mode == "perforate":
         cmds.append(Cmd("J1", note="Perforating fold lines"))
@@ -321,59 +326,100 @@ def build_job(sheet: CutSheet, st: CutSettings) -> list[Cmd]:
     return cmds
 
 
-def build_test_cut(st: CutSettings, x: float = 10.0, y: float = 10.0) -> list[Cmd]:
-    """Silhouette-style test cut, no registration: a 10 mm square with a
-    triangle inside, at (x, y) mm from the mat's top-left corner. Peel the
-    triangle: it should come away cleanly while the backing stays uncut."""
-    sq = [(x, y), (x + 10, y), (x + 10, y + 10), (x, y + 10), (x, y)]
-    tri = [(x + 2.5, y + 7.5), (x + 5, y + 2.5), (x + 7.5, y + 7.5), (x + 2.5, y + 7.5)]
-    cmds = _start(st.mat) + _tool(1, st.force, st.speed, blade=True)
-    if st.depth:
-        cmds.append(Cmd(f"TF{_clamp(st.depth, 1, 10)},1"))
-    cmds[-1].note = "Test cut"
-    cmds += _path_cmds(tri, 0, 0, overcut=0.5) + _path_cmds(sq, 0, 0, overcut=0.5)
-    cmds += _end(y + 25)
-    return cmds
-
-
+# ------------------------------------------------------------------ test sheet
+# Every test is a printed sheet with registration marks: the Cameo finds them on the paper
+# before anything touches it, so no cut lands off the paper (a test sent to a fixed place on
+# the mat, without marks, cut into the ES mat on 2026-12-21).
 TEST_CREASE_FORCES = (10, 15, 20, 25, 30)
 
 
-def test_crease_layout(forces=TEST_CREASE_FORCES, x: float = 10.0, y: float = 10.0):
-    """(creases, ticks, outline) of the crease test, in mm from the mat's top-left corner: a
-    40 mm fold line for each force, 12 mm apart, with as many short cuts above it as its place
-    in the row (1 tick: the first force), and a cut around the whole strip."""
-    creases, ticks = [], []
-    for k in range(len(forces)):
-        cx = x + 8 + 12 * k
-        creases.append([(cx, y + 9), (cx, y + 49)])
-        for t in range(k + 1):
-            tx = cx + (t - k / 2) * 1.5
-            ticks.append([(tx, y + 3), (tx, y + 6)])
-    w = 16 + 12 * (len(forces) - 1)
-    outline = [(x, y), (x + w, y), (x + w, y + 54), (x, y + 54), (x, y)]
-    return creases, ticks, outline
+def test_sheet(paper: str = "letter", forces=TEST_CREASE_FORCES) -> CutSheet:
+    """A test cut (a square with a triangle inside) and a strip with a fold line for each
+    force, laid out inside the registration marks."""
+    from .render import PAPER
+    W, H = PAPER.get(paper, PAPER["letter"])
+    forces = list(forces)[:7]
+    sh = CutSheet(0, "Test sheet", W, H)
+    x, y = 30.0, 40.0
+    sh.cuts.append([(x + 5, y + 15), (x + 10, y + 5), (x + 15, y + 15), (x + 5, y + 15)])   # the triangle first
+    sh.cuts.append([(x, y), (x + 20, y), (x + 20, y + 20), (x, y + 20), (x, y)])
+    sx, sy, gap, tall = 70.0, 40.0, 18.0, 80.0
+    w = 2 * 9 + gap * (len(forces) - 1)
+    sh.cuts.append([(sx, sy), (sx + w, sy), (sx + w, sy + tall), (sx, sy + tall), (sx, sy)])
+    for k, f in enumerate(forces):
+        cx = sx + 9 + gap * k
+        sh.creases.append([(cx, sy + 2), (cx, sy + tall - 2)])
+        sh.crease_forces.append(f)
+    return sh
 
 
-def build_test_crease(st: CutSettings, forces=TEST_CREASE_FORCES, x: float = 10.0, y: float = 10.0) -> list[Cmd]:
-    """No registration: fold lines with the embossing tool (st.crease_holder, st.crease_speed),
-    one at each force, then the blade cuts the counting ticks and the strip out. Fold the strip
-    along each line: the lowest force that folds cleanly, without cracking the surface, wins."""
-    creases, ticks, outline = test_crease_layout(forces, x, y)
-    cmds = _start(st.mat)
-    for f, path in zip(forces, creases):
-        tool = _tool(st.crease_holder, f, st.crease_speed, blade=False)
-        tool[0].note = f"Creasing at force {f}"
-        cmds += tool + _path_cmds(path, 0, 0)
-    cmds += _tool(1, st.force, st.speed, blade=True)
-    if st.depth:
-        cmds.append(Cmd(f"TF{_clamp(st.depth, 1, 10)},1"))
-    cmds[-1].note = "Cutting the strip out"
-    for p in ticks:
-        cmds += _path_cmds(p, 0, 0)
-    cmds += _path_cmds(outline, 0, 0, overcut=0.5)
-    cmds += _end(y + 70)
-    return cmds
+def render_test_sheet(out, paper: str = "letter", forces=TEST_CREASE_FORCES, pages: list | None = None):
+    """The test sheet as a one-page PDF: marks, light guides where it will cut and crease,
+    each fold line's force, and what to do."""
+    from reportlab.lib.colors import Color
+    from reportlab.pdfgen import canvas
+    sh = test_sheet(paper, forces)
+    W, H = sh.w, sh.h
+    c = canvas.Canvas(out, pagesize=(W * mm, H * mm))
+    c.setTitle("Disc Design cut test sheet")
+    draw_regmarks(c, W, H)
+    Y = lambda v: (H - v) * mm  # noqa: E731  (the sheet's y runs down)
+    c.setStrokeColor(Color(.6, .6, .6))
+    c.setLineWidth(.2 * mm)
+    for path in sh.cuts:
+        p = c.beginPath()
+        p.moveTo(path[0][0] * mm, Y(path[0][1]))
+        for px, py in path[1:]:
+            p.lineTo(px * mm, Y(py))
+        c.drawPath(p, stroke=1, fill=0)
+    c.setDash(1.5 * mm, 1.5 * mm)
+    for path in sh.creases:
+        c.line(path[0][0] * mm, Y(path[0][1]), path[1][0] * mm, Y(path[1][1]))
+    c.setDash()
+    c.setFillColor(black)
+    c.setFont("Helvetica-Bold", 9)
+    for path, f in zip(sh.creases, sh.crease_forces):
+        c.drawString((path[0][0] + 1.5) * mm, Y(path[0][1] + 6), str(f))
+    sq = sh.cuts[1]
+    c.setFont("Helvetica", 7)
+    c.drawString(sq[0][0] * mm, Y(sq[2][1] + 5), "Test cut")
+    strip = sh.cuts[2]
+    c.drawString(strip[0][0] * mm, Y(strip[2][1] + 5), "Fold lines: the number is the force")
+    c.setFont("Helvetica-Bold", 11)
+    top = strip[2][1] + 22
+    c.drawString(30 * mm, Y(top), "Cut test sheet")
+    c.setFont("Helvetica", 9)
+    lines = [
+        "1. Put this sheet on the cutting mat with the black square at the top-left, as for any print & cut sheet.",
+        "2. Load the mat and press Cut next to Test Sheet (Cut page). The Cameo finds the marks before it cuts.",
+        "3. The triangle should lift out of the square cleanly, with the mat unmarked.",
+        "4. Fold the strip along each line. The lowest force that folds cleanly, without cracking the surface,",
+        "    is the one to use as Crease Force.",
+        "",
+        "Tool: ______________________    Force that worked: ________",
+    ]
+    for k, line in enumerate(lines):
+        c.drawString(30 * mm, Y(top + 7 + 5 * k), line)
+    c.showPage()
+    c.save()
+    if pages is not None:
+        pages[:] = [{"label": "Cut test sheet", "side": "single", "flip": False}]
+    return sh
+
+
+def build_test_sheet(st: CutSettings, paper: str = "letter", forces=TEST_CREASE_FORCES) -> list[Cmd]:
+    """The test sheet's cut job: registration on its marks, then the fold lines, then the cuts."""
+    return build_job(test_sheet(paper, forces), st)
+
+
+def unregistered(cmds: list[Cmd]) -> bool:
+    """Whether the job would move a tool on the mat before finding registration marks."""
+    for c in cmds:
+        if c.text.startswith("TB123"):
+            return False
+        if c.text[:1] in ("M", "D") and c.text[1:2].isdigit():
+            return True
+    return any(c.text[:1] in ("M", "D") and c.text[1:2].isdigit() for c in cmds)
 
 
 def job_text(cmds: list[Cmd]) -> str:
@@ -589,6 +635,9 @@ class Cameo:
     # -- jobs
     def run(self, cmds: list[Cmd], progress=None, cancel=None):
         """Send a job. progress(fraction, message); cancel: threading.Event."""
+        if unregistered(cmds):
+            raise CutterError("Not sent: every job must find the registration marks on the paper before it "
+                              "cuts, and this one doesn't")
         total = sum(len(c.encode()) for c in cmds) or 1
         sent = 0
         batch = bytearray()

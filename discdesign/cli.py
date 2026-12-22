@@ -213,11 +213,11 @@ def main(argv=None):
                     help="fold lines: embossing tool (holder 2), light blade score, perforate, or off")
     ct.add_argument("--crease-holder", type=int, choices=[1, 2])
     ct.add_argument("--crease-force", type=int)
-    ct.add_argument("--test-cut", action="store_true",
-                    help="cut a 10 mm test square at the mat's top-left instead (no marks needed)")
-    ct.add_argument("--test-crease", nargs="*", type=int, metavar="FORCE",
-                    help="crease test at the mat's top-left instead: a fold line with the embossing tool "
-                         "at each force (default 10 15 20 25 30), 1 to 5 ticks above them, cut out as a strip")
+    ct.add_argument("--test-sheet", nargs="*", type=int, metavar="FORCE",
+                    help="cut the printed test sheet instead (see --test-sheet-pdf): a test cut and a fold "
+                         "line at each force (default 10 15 20 25 30), found by its registration marks")
+    ct.add_argument("--test-sheet-pdf", metavar="FILE",
+                    help="write the test sheet to print (with --test-sheet's forces) and stop")
 
     b = sub.add_parser("burn", help="burn an imported album to an audio CD (cdrdao, with CD-TEXT)")
     b.add_argument("source", help="album folder, or a project saved from one")
@@ -612,8 +612,8 @@ def main(argv=None):
         return 0
 
     if args.cmd == "cut":
-        from .cutter import (TEST_CREASE_FORCES, Cameo, CutSettings, CutterError, build_job, build_test_crease,
-                             build_test_cut, cut_sheets,
+        from .cutter import (TEST_CREASE_FORCES, Cameo, CutSettings, CutterError, build_job, build_test_sheet,
+                             cut_sheets, render_test_sheet,
                              job_text)
         projs = [_load(src)[0] for src in args.source]
         o = projs[0].output
@@ -640,15 +640,15 @@ def main(argv=None):
             st.search_x, st.search_y = args.search_shift
         if args.offset:
             st.offset_x, st.offset_y = args.offset
-        if args.test_cut:
-            cmds = build_test_cut(st)
-            what = "test cut"
-        elif args.test_crease is not None:
-            forces = [f for f in args.test_crease if 1 <= f <= 33][:8] or list(TEST_CREASE_FORCES)
-            cmds = build_test_crease(st, forces)
-            what = "crease test"
-            print("Fold lines, left to right (ticks above each): "
-                  + ", ".join(f"{i} tick{'s' if i > 1 else ''} = force {f}" for i, f in enumerate(forces, 1)))
+        forces = [f for f in (args.test_sheet or []) if 1 <= f <= 33][:7] or list(TEST_CREASE_FORCES)
+        if args.test_sheet_pdf:
+            render_test_sheet(args.test_sheet_pdf, o.paper, forces)
+            print(f"Wrote {args.test_sheet_pdf}. Print it at actual size, then cut it with --test-sheet "
+                  f"(the same forces).")
+            return 0
+        if args.test_sheet is not None:
+            cmds = build_test_sheet(st, o.paper, forces)
+            what = "test sheet"
         else:
             sheets = cut_sheets(projs, args.pieces)
             if args.list or args.page is None:

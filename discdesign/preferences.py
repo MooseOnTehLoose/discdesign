@@ -537,7 +537,7 @@ class Preferences(Adw.Window):
                         x.crease_mode, x.crease_force = fold, fold_force
             self.edit_out(change)
             if key in MATERIALS and key not in TESTED_MATERIALS:
-                self.toast("Untested starting point: do a test cut on a scrap first")
+                self.toast("Untested starting point: cut the test sheet first")
         g = self.group(page, "Blade (Tool 1)", "Silhouette Cameo. " + self.BOTH)
         row = self.combo(g, "Material", [("custom", "Custom")] + [(k, v[0]) for k, v in MATERIALS.items()],
                          lambda: self.out.cut_material, material)

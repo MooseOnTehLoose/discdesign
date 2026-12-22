@@ -447,7 +447,7 @@ Avery 8692 sheets are already die-cut.
 1. **Registration Marks** are on by default (Print or Cut page). Export and print the PDF. The
    pages to cut get Silhouette type-1 marks (5 mm square at the top-left, 10 mm × 0.5 mm L marks,
    10 mm from the edges) and have no crop marks.
-2. Press **Find** to connect to the cutter, then run a **Test Cut** on a scrap of your card stock.
+2. Press **Find** to connect to the cutter. Then print the **Test Sheet** and cut it (see below).
    A 10 mm square with a triangle inside is cut 10 mm from the mat's top-left corner. The
    settings start at the tested glossy photo paper preset: ES mat, force 25, speed 5, AutoBlade
    depth 8.
@@ -466,7 +466,7 @@ and press the ES button.
 |---|---|---|---|---|---|
 | Glossy photo paper, ES mat | ES | 25 | 5 | 8 | tested on 0.22 mm glossy with a new AutoBlade: clean, no slip; also scores fold lines (depth 1, force 15) |
 
-For other paper choose **Custom**, start from the glossy settings and adjust with test cuts.
+For other paper choose **Custom**, start from the glossy settings and adjust with the test sheet.
 
 A worn blade cuts much shallower than its depth setting suggests: if the cut stops short, try a
 new AutoBlade before raising the numbers. For a manual (ratchet) blade, set AutoBlade Depth to 0
@@ -475,11 +475,15 @@ and set the depth on the blade.
 Fold lines can be creased with the **embossing tool** (tool holder 2 by default, with the blade in
 holder 1), a **light blade score** (holder 1, depth 1), a **perforation**, or not at all.
 
-**Test Crease…** (Cut page) finds the embossing force without wasting a printed sheet: on a scrap at
-the mat's top-left it embosses five 40 mm fold lines at forces 10, 15, 20, 25 and 30, then the blade
-cuts one to five ticks above them (one tick: force 10) and cuts the strip out. Fold along each line
-and use the lowest force that folds cleanly without cracking the surface. The Cameo may report an
-embossing tool's holder as empty: it has no ID chip, and that doesn't matter.
+**Test Sheet** (Cut page): *Print…* prints a sheet with registration marks, a test cut (a square
+with a triangle inside) and a strip with fold lines at forces 10, 15, 20, 25 and 30, each printed
+beside its line. Put it on the mat like any print & cut sheet and press *Cut…*: the Cameo finds the
+marks, creases the lines with the current fold setting (the embossing tool by default) and cuts the
+square, the triangle and the strip out. The triangle should lift out cleanly; fold the strip along
+each line and use the lowest force that folds cleanly without cracking the surface.
+
+Every job Disc Design sends finds the registration marks on the paper before anything touches it:
+a job that would cut or crease without them is refused, so nothing lands off the paper and on the mat.
 
 Command line equivalents:
 
@@ -491,8 +495,8 @@ Command line equivalents:
 ./discdesign.sh cut ~/Music/A --page 1 --material glossy-photo-es
 ./discdesign.sh cut ~/Music/A --page 1 --mat es --force 30 --depth 8
 ./discdesign.sh cut ~/Music/A --page 1 --dry-run cmds.txt   # just write the commands
-./discdesign.sh cut ~/Music/A --test-cut
-./discdesign.sh cut ~/Music/A --test-crease                 # or pick the forces: --test-crease 15 20 25
+./discdesign.sh cut ~/Music/A --test-sheet-pdf test.pdf    # print this test sheet, then:
+./discdesign.sh cut ~/Music/A --test-sheet                  # or pick the forces: --test-sheet 15 20 25
 ```
 
 Give `cut` the same sources and options you exported with, so its page numbers match the PDF.
@@ -500,7 +504,7 @@ Give `cut` the same sources and options you exported with, so its page numbers m
 Material presets (`--material`, or Material on the Cut page): `plain-paper-es`, `photo-light-es`
 (light 30 lb photo paper for folding booklets), `glossy-photo-es`, `satin-photo-es`,
 `matte-photo-es`, `cardstock-es`. All are for the electrostatic mat. Only `glossy-photo-es` is
-tested on a Cameo 5; the others are starting points, so do a test cut on a scrap first.
+tested on a Cameo 5; the others are starting points, so cut the test sheet first.
 Protocol notes and test results are in [docs/cameo5-findings.md](docs/cameo5-findings.md).
 Bluetooth uses the `bleak` package (the Flatpak includes it and has BlueZ access). Keep the Cameo
 in range, and close Silhouette Studio or Silhouette Go on other devices: a connected Cameo

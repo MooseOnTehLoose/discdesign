@@ -1796,14 +1796,17 @@ class Window(Adw.ApplicationWindow):
         find.connect("clicked", lambda *_: self.find_cutter())
         self.cutter_row.add_suffix(find)
         g.add(self.cutter_row)
-        g.add(Adw.ButtonRow(title="Test Cut…", start_icon_name="edit-cut-symbolic", action_name="win.test-cut"))
-        g.add(Adw.ButtonRow(title="Test Crease…", start_icon_name="format-justify-fill-symbolic",
-                            action_name="win.test-crease"))
+        test = Adw.ActionRow(title="Test Sheet", subtitle="A test cut and fold lines at five forces, on a printed "
+                             "sheet with registration marks. Print it, then cut it")
+        for label, action, tip in (("Print…", "win.print-test-sheet", "Print the test sheet"),
+                                   ("Cut…", "win.cut-test-sheet", "Cut the printed test sheet")):
+            test.add_suffix(Gtk.Button(label=label, action_name=action, valign=Gtk.Align.CENTER, tooltip_text=tip))
+        g.add(test)
 
         g = Adw.PreferencesGroup(
             title="Blade (Tool 1)",
             description="Choosing a material fills in the settings below. Only heavy glossy photo paper "
-                        "is tested so far; for any other, do a test cut on a scrap first: the triangle "
+                        "is tested so far; for any other, cut the test sheet first: the triangle "
                         "should lift out cleanly and the mat stay unscored.")
         page.add(g)
         from .cutter import MATERIALS, TESTED_MATERIALS
@@ -1814,7 +1817,7 @@ class Window(Adw.ApplicationWindow):
             if not m:
                 return
             if out().cut_material not in TESTED_MATERIALS:
-                self.toast("Untested starting point: do a test cut on a scrap first", timeout=6)
+                self.toast("Untested starting point: cut the test sheet first", timeout=6)
             _, mat, force, speed, depth, passes, fold, fold_force = m
             rows["mat"].set_selected([k for k, _ in CUT_MATS].index(mat))
             for key, v in (("force", force), ("speed", speed), ("depth", depth), ("passes", passes)):
@@ -1977,26 +1980,35 @@ class Window(Adw.ApplicationWindow):
                self.proj.output.crease_mode == "emboss" else ""),
             build_job(sheet, self._settings()), f"page {sheet.page}")
 
-    def test_cut(self):
-        from .cutter import build_test_cut
-        self._confirm_cut(
-            "Test Cut?",
-            "Cuts a 10 mm square with a triangle inside, 10 mm in from the top-left corner of the mat. "
-            "Put a scrap of the card stock there and load the mat.",
-            build_test_cut(self._settings()), "test cut")
+    def print_test_sheet(self):
+        """The cut test sheet, to the inserts printer (or through the print dialog)."""
+        from .cutter import render_test_sheet
+        paper = self.proj.output.paper
+        produce = lambda out, pages=None: render_test_sheet(out, paper, pages=pages)  # noqa: E731
+        printer = AppSettings.load().printer_inserts
+        note = " Then put it on the mat with the black square at the top-left and press Cut next to Test Sheet."
+        if printer:
+            self._send_to_printer(printer, "Cut test sheet", produce, False, {}, note)
+            return
+        a4 = paper == "a4"
+        self._print_pdf("Cut test sheet", produce,
+                        Gtk.PaperSize.new(Gtk.PAPER_NAME_A4 if a4 else Gtk.PAPER_NAME_LETTER),
+                        {"PPDName": "A4" if a4 else "Letter", "Name": "iso_a4" if a4 else "na_letter"},
+                        sent_msg="Sent to {printer}." + note)
 
-    def test_crease(self):
-        from .cutter import TEST_CREASE_FORCES, build_test_crease
+    def cut_test_sheet(self):
+        from .cutter import TEST_CREASE_FORCES, build_test_sheet
         st = self._settings()
-        forces = ", ".join(f"{i} tick{'s' if i > 1 else ''} = force {f}" for i, f in enumerate(TEST_CREASE_FORCES, 1))
+        how = {"emboss": f"the embossing tool in holder {st.crease_holder}",
+               "score": "a light blade score", "perforate": "perforation"}.get(st.crease_mode)
+        folds = (f"creases its fold lines with {how} at forces "
+                 f"{', '.join(map(str, TEST_CREASE_FORCES))} (printed by each line), then ") if how else ""
         self._confirm_cut(
-            "Crease Test?",
-            f"Creases five fold lines with the embossing tool in holder {st.crease_holder} (speed "
-            f"{st.crease_speed}), one at each force, then the blade cuts the strip out with ticks above "
-            f"each line: {forces}. Put a scrap at least 75 × 65 mm at the top-left of the mat and load it.\n\n"
-            "Fold along each line: the lowest force that folds cleanly, without cracking the surface, is "
-            "the one to use as Crease Force.",
-            build_test_crease(st), "crease test")
+            "Cut the Test Sheet?",
+            "Put the printed test sheet on the mat with the black square at the top-left, and load the "
+            f"mat. The Cameo finds the registration marks, {folds}cuts the square, the triangle and the "
+            "strip out.",
+            build_test_sheet(st, self.proj.output.paper), "test sheet")
 
     def _confirm_cut(self, heading, body, cmds, what):
         dlg = Adw.AlertDialog(heading=heading, body=body)
@@ -2044,7 +2056,7 @@ class Window(Adw.ApplicationWindow):
             if err:
                 self.toast(f"Cut stopped: {err}", timeout=8)
             else:
-                done = what if what.startswith("page") else f"the {what}"   # "page 1", "the test cut"
+                done = what if what.startswith("page") else f"the {what}"   # "page 1", "the test sheet"
                 self.toast(f"Finished {done}. The mat has been unloaded.", timeout=6)
             return False
         threading.Thread(target=work, daemon=True).start()
@@ -3399,8 +3411,8 @@ class Window(Adw.ApplicationWindow):
             ("calibration", lambda *_: self.export_calibration()),
             ("duplex-test", lambda *_: self.export_duplex_test()),
             ("duplex-test-cards", lambda *_: self.export_duplex_test(cards=True)),
-            ("test-cut", lambda *_: self.test_cut()),
-            ("test-crease", lambda *_: self.test_crease()),
+            ("print-test-sheet", lambda *_: self.print_test_sheet()),
+            ("cut-test-sheet", lambda *_: self.cut_test_sheet()),
             ("export-disc", lambda *_: self.export_disc()),
             ("print-disc", lambda *_: self.print_job("discs")),
             ("print-disc-test", lambda *_: self.print_disc(test=True)),
