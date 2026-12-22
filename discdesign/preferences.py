@@ -119,11 +119,13 @@ class Preferences(Adw.Window):
         fn(self.out)
         after = asdict(self.out)
         new = {k: v for k, v in after.items() if before[k] != v}
-        if self.out.cut_mat == "es" and self.out.crease_mode == "emboss":     # see cutter.check_settings
+        from .cutter import emboss_allowed
+        if self.out.crease_mode == "emboss" and not emboss_allowed(self.out.cut_mat):  # cutter.check_settings
             self.out.crease_mode = "score"
             after["crease_mode"] = "score"
             new = {k: v for k, v in after.items() if before[k] != v}
-            self.toast("The embossing tool isn't used on the electrostatic mat: fold lines use a light blade score")
+            self.toast("The embossing tool needs the embossing mat, which isn't supported yet: fold lines "
+                       "use a light blade score")
         if not new:
             return
         machine = dict(AppSettings.load().machine)
@@ -554,7 +556,7 @@ class Preferences(Adw.Window):
         self.spin(g, "Passes", 1, 4, 1, 0, *o("cut_passes"))
         g = self.group(page, "Fold Lines")
         self.combo(g, "Crease With", CREASE_MODES, *o("crease_mode"))
-        self.spin(g, "Crease Force", 1, 25, 1, 0, *o("crease_force"), "At most 25: harder stops the mat")
+        self.spin(g, "Crease Force", 1, 33, 1, 0, *o("crease_force"))
         self.spin(g, "Crease Speed", 1, 30, 1, 0, *o("crease_speed"))
         g = self.group(page, "Cutter", "Your cutter's own, so every new project gets it.")
         self.spin(g, "Embossing Tool Holder", 1, 2, 1, 0, *o("crease_holder"))
