@@ -680,15 +680,19 @@ class Window(Adw.ApplicationWindow):
         self._loaders.append(lambda: row.set_value(float(getter())))
         return row
 
-    def _slider(self, group, title, lo, hi, step, getter, setter, subtitle=""):
-        """A slider with its value beside it."""
+    def _slider(self, group, title, lo, hi, step, getter, setter, subtitle="", typed=False):
+        """A slider with its value beside it. typed: the value is a box that can be typed in."""
         row = Adw.ActionRow(title=title, subtitle=subtitle)
         scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, step)
         scale.set_size_request(200, -1)
         scale.set_valign(Gtk.Align.CENTER)
-        scale.set_draw_value(True)
+        scale.set_draw_value(not typed)
         scale.set_value_pos(Gtk.PositionType.LEFT)
         scale.connect("value-changed", lambda s: self._edit(lambda: setter(round(s.get_value(), 2))))
+        if typed:       # shares the slider's adjustment, so each follows the other
+            row.add_suffix(Gtk.SpinButton(adjustment=scale.get_adjustment(), digits=scale.get_digits(),
+                                          numeric=True, width_chars=4, valign=Gtk.Align.CENTER,
+                                          tooltip_text=title))
         row.add_suffix(scale)
         row.scale = scale
         group.add(row)
@@ -715,9 +719,9 @@ class Window(Adw.ApplicationWindow):
                                         "then pick the case and the disc.\n"
                                         "Network shares from Files work too, or drop a folder here.")
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER)
-        for label, action, classes in (("New Project…", "win.new-project", ["pill", "suggested-action"]),
-                                       ("Open Project…", "win.open-project", ["pill"]),
-                                       ("Start Blank", "win.new", ["flat"])):
+        for label, action, classes in (("New Project", "win.new-project", ["pill", "suggested-action"]),
+                                       ("Open Project", "win.open-project", ["pill"]),
+                                       ("Start Blank", "win.new", ["pill"])):
             b = Gtk.Button(label=label, action_name=action)
             for c in classes:
                 b.add_css_class(c)
@@ -1116,7 +1120,8 @@ class Window(Adw.ApplicationWindow):
                      "Arc the title and artist around the disc. Off: straight, near the top")
         self.disc_text_mm_row = self._slider(
             g, "Distance from Edge", 3.5, 48, 0.5, lambda: st().disc_text_mm,
-            lambda v: setattr(st(), "disc_text_mm", v), "Millimetres, moves the curved text in and out")
+            lambda v: setattr(st(), "disc_text_mm", v), "Millimetres, moves the curved text in and out",
+            typed=True)
         self.disc_bar_row = self._switch(
             g, "Bar Behind Text", lambda: st().disc_bar,
             lambda v: (setattr(st(), "disc_bar", v), self._sync_disc_bar()),
@@ -1134,10 +1139,10 @@ class Window(Adw.ApplicationWindow):
             lambda v: setattr(st(), self._bar_mm_attr(), round(v, 1)), "Millimetres")
         self.disc_arc_rows = [
             self._slider(g, "Top Ring", 0, 180, 5, lambda: st().disc_arc_top,
-                         lambda v: setattr(st(), "disc_arc_top", v), "Degrees, behind the title"),
+                         lambda v: setattr(st(), "disc_arc_top", v), "Degrees, behind the title", typed=True),
             self._slider(g, "Bottom Ring", 0, 180, 5, lambda: st().disc_arc_bottom,
                          lambda v: setattr(st(), "disc_arc_bottom", v),
-                         "Degrees, behind the artist. Both at 180: a full circle"),
+                         "Degrees, behind the artist. Both at 180: a full circle", typed=True),
             self._spin(g, "End Radius", 0, 20, 0.5, 1, lambda: st().disc_arc_radius,
                        lambda v: setattr(st(), "disc_arc_radius", round(v, 1)),
                        "Millimetres, rounds the rings' ends. 0: square; half the bar width: fully round")]
