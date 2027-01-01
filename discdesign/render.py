@@ -187,10 +187,12 @@ class Canvas(_RLCanvas):
     _dd_page_label = ""
     _dd_page_side = ""       # front | back of a two-sided sheet ("" = one-sided)
     _dd_page_flip = ""       # long | short: the edge the sheet turns over on
+    _dd_text: dict = None    # where each panel's text starts in _code: see element()
     _dd_bgs: list = None     # the art drawn on this page so far (see draw_image_cover)
 
     def showPage(self):
         self._dd_bgs = []
+        self._dd_text = {}
         if self._dd_labels is not None:
             self._dd_labels.append(self._dd_page_label)
         if self._dd_pages is not None:
@@ -216,6 +218,16 @@ class Canvas(_RLCanvas):
             effect = el.effect or effect
             ecol = el.effect_color or ecol
         return effect, ecol
+
+    def _effect_margins(self):
+        """The current element's extra effect margins (sides, top and bottom), page points."""
+        es = self._dd_els[-1].es if self._dd_els else None
+        return (es.effect_mx * mm, es.effect_my * mm) if es else (0.0, 0.0)
+
+    def _page_scale(self):
+        """Page points per unit of the current coordinates."""
+        m = self._currentMatrix
+        return math.sqrt(abs(m[0] * m[3] - m[1] * m[2])) or 1.0
 
     def dd_box(self, x, y, w, h):
         """Record that the current element covers this box (in the current coordinates)."""
@@ -250,6 +262,8 @@ class Canvas(_RLCanvas):
         total = sum(_rl_stringWidth(seg, f, size) for seg, f in parts)
         x0 = x - (total if anchor == "r" else total / 2 if anchor == "c" else 0)
         if text.strip():
+            if self._dd_els:
+                self._dd_els[-1].has_text = True
             self.dd_box(x0, y - size * 0.25, total, size * 0.98)
         effect, ecol = self._effect() if text.strip() else ("none", None)
         if effect in PATCH_EFFECTS:
@@ -260,14 +274,14 @@ class Canvas(_RLCanvas):
             self._patch_text(effect, ecol, size, box=(min(xs), min(ys), max(xs), max(ys)))
         if effect == "box":
             pad = size * BOX_PAD
-            self.saveState()
-            self.setFillColor(ecol)
-            bx, by, bw, bh = x0 - pad, y - size * 0.25 - pad * 0.6, total + 2 * pad, size * 0.98 + pad * 1.2
-            if self._box_square():
-                self.rect(bx, by, bw, bh, stroke=0, fill=1)
+            mx, my = (v / self._page_scale() for v in self._effect_margins())
+            px, py = max(0.0, pad + mx), max(0.0, pad * 0.6 + my)
+            rect = (x0 - px, y - size * 0.25 - py, total + 2 * px, size * 0.98 + 2 * py)
+            radius = 0 if self._box_square() else pad * 0.5
+            if mx > 0 or my > 0:    # could cover text already drawn: goes under all the element's text
+                self._dd_els[-1].line_boxes.append((tuple(self._currentMatrix), rect, radius, ecol))
             else:
-                self.roundRect(bx, by, bw, bh, pad * 0.5, stroke=0, fill=1)
-            self.restoreState()
+                self._line_box(rect, radius, ecol)
         if effect == "outline":
             self.saveState()
             self.setStrokeColor(ecol)
@@ -280,11 +294,30 @@ class Canvas(_RLCanvas):
         self._segments(x0, y, parts, size)
         self.setFont(font, size)
 
+    def _line_box(self, rect, radius, col, m=None):
+        """One line's box, in the current coordinates or those of the matrix m."""
+        self.saveState()
+        if m is not None:
+            self._to_page()
+            self.transform(*m)
+        self.setFillColor(col)
+        if radius:
+            self.roundRect(*rect, radius, stroke=0, fill=1)
+        else:
+            self.rect(*rect, stroke=0, fill=1)
+        self.restoreState()
+
+    def _to_page(self):
+        """Go back to page coordinates (inside a saveState)."""
+        a, b, cc, d, e, f = self._currentMatrix
+        det = a * d - b * cc or 1.0
+        self.transform(d / det, -b / det, -cc / det, a / det, (cc * f - d * e) / det, (b * e - a * f) / det)
+
     def _patch_text(self, effect, ecol, size, box=None, arc=None):
         """Note text that wants a patch effect: its element draws one patch behind all
         of its text when it ends (see element()); text outside any element gets its own."""
         m = self._currentMatrix
-        scale = math.sqrt(abs(m[0] * m[3] - m[1] * m[2])) or 1.0
+        scale = self._page_scale()
         if arc is not None:   # (cx, cy, radius, thickness, a0, a1) in the current coordinates
             cx, cy, r, th, a0, a1 = arc
             rot = math.atan2(m[1], m[0])
@@ -294,7 +327,9 @@ class Canvas(_RLCanvas):
         k = getattr(getattr(self, "_fillColorObj", None), "strength", 0.5)
         if el is not None and el.es.effect_strength >= 0:
             k = el.es.effect_strength
-        fx = (effect, ecol, self._box_square(), min(max(k, 0.0), 1.0))
+        # boxes are in page coordinates, where the sides of text turned 90 degrees are its top and bottom
+        fx = (effect, ecol, self._box_square(), min(max(k, 0.0), 1.0), self._effect_margins(),
+              abs(m[1]) > abs(m[0]))
         if el is None:
             _draw_patch(self, fx, size * scale, [box] if box else [], [arc] if arc else [])
             return
@@ -357,22 +392,93 @@ def _load_image(path: str) -> Image.Image | None:
         return None
 
 
+@dataclass(frozen=True)
+class Art:
+    """An image and how it was moved and zoomed (model.clean_crop). False if there is none."""
+    path: str = ""
+    crop: tuple = ()
+
+    def __bool__(self):
+        return bool(self.path)
+
+
+def art(p: Project, *slots: str) -> Art:
+    """The first of these images (model.Images) that the project has."""
+    for k in slots:
+        if getattr(p.images, k):
+            return Art(getattr(p.images, k), tuple(p.images.crops.get(k) or ()))
+    return Art()
+
+
+def crop_box(iw: int, ih: int, aspect: float, crop=()) -> tuple[int, int, int, int]:
+    """The part of an iw x ih image that fills a box of this aspect (width / height)."""
+    if iw / ih > aspect:
+        w, h = int(ih * aspect), ih
+    else:
+        w, h = iw, int(iw / aspect)
+    if not crop:
+        x, y = (iw - w) // 2, (ih - h) // 2
+        return x, y, x + w, y + h
+    zoom, cx, cy = crop
+    w, h = max(1, round(w / zoom)), max(1, round(h / zoom))
+    x, y = (max(0, min(n - s, round(n * c - s / 2))) for n, s, c in ((iw, w, cx), (ih, h, cy)))
+    return x, y, x + w, y + h
+
+
+def art_frames(p: Project, slot: str) -> list[dict]:
+    """The shapes an image is cropped to in this project: {"name", "w", "h" (mm, with the bleed),
+    "bleed": (left, bottom, right, top), "hole": a disc's, else 0}. If nothing uses it now, the
+    shapes it is meant for."""
+    o = p.output
+    on, b = o.pieces, o.bleed_mm
+    booklet = o.standard_front != "single"
+    left, right, every = (1, 1, 0, 1), (0, 1, 1, 1), (1, 1, 1, 1)
+    printed = o.disc_kind == "printed"
+    outer, inner = disc_geometry(o)[:2] if printed else (AVERY_DIAMETER + 2 * AVERY_BLEED,
+                                                         AVERY_HOLE - 2 * AVERY_BLEED)
+    uses = [        # images in order of preference, is it printed, name, size, edges with bleed
+        (("front",), "standard_front" in on, "Front cover", FRONT_W, FRONT_H, right if booklet else every),
+        (("front",), "slim" in on, "Slim insert front", FRONT_W, FRONT_H, right),
+        (("back",), "standard_tray" in on, "Tray card", TRAY_W - 2 * TRAY_SPINE, TRAY_H, (0, 1, 0, 1)),
+        (("back",), "slim" in on, "Slim insert back", FRONT_W, FRONT_H, left),
+        (("inside",), "standard_front" in on and booklet, "Booklet inside", FRONT_W, FRONT_H, right),
+        (("inside",), "standard_front" in on and not booklet and o.single_back, "Card back",
+         FRONT_W, FRONT_H, every),
+        (("inside", "back"), "standard_front" in on and booklet, "Booklet back", FRONT_W, FRONT_H, left),
+        (("tray_inside", "inside", "front"), "standard_tray" in on and o.tray_back, "Tray card inside",
+         TRAY_W, TRAY_H, every),
+        (("disc", "front"), True, "Disc", outer, outer, None),
+    ]
+    out = []
+    for wanted in (lambda slots, used: used and next((k for k in slots if getattr(p.images, k)), "") == slot,
+                   lambda slots, used: slots[0] == slot):
+        for slots, used, name, w, h, edges in uses:
+            if wanted(slots, used):
+                bl = tuple(b * e for e in edges or (0, 0, 0, 0))
+                out.append({"name": name, "w": w + bl[0] + bl[2], "h": h + bl[1] + bl[3], "bleed": bl,
+                            "hole": inner if edges is None else 0})
+        if out:
+            break
+    return out
+
+
+def page_frame(p: Project, n: int) -> dict:
+    """The shape of the picture on an added booklet page (see art_frames)."""
+    b = p.output.bleed_mm
+    return {"name": f"Page {n}", "w": FRONT_W + b, "h": FRONT_H + 2 * b,
+            "bleed": (0, b, b, b) if n % 2 else (b, b, 0, b), "hole": 0}
+
+
 @lru_cache(maxsize=64)
-def _cover_crop(path: str, w_mm: float, h_mm: float, dpi: int = 300, fade=None):
-    """Centre-crop the image to the box aspect and cap resolution; returns
+def _cover_crop(path: str, w_mm: float, h_mm: float, dpi: int = 300, fade=None, crop=()):
+    """Crop the image to the box aspect and cap resolution; returns
     (ImageReader, the PIL image). fade = (rgb, max_alpha, height_fraction) blends a
     smooth gradient into the bottom."""
     im = _load_image(path)
     if im is None:
         return None
     target = w_mm / h_mm
-    iw, ih = im.size
-    if iw / ih > target:
-        nw = int(ih * target)
-        im = im.crop(((iw - nw) // 2, 0, (iw - nw) // 2 + nw, ih))
-    else:
-        nh = int(iw / target)
-        im = im.crop((0, (ih - nh) // 2, iw, (ih - nh) // 2 + nh))
+    im = im.crop(crop_box(*im.size, target, crop))
     max_px = int(w_mm / 25.4 * dpi)
     if im.width > max_px:
         im = im.resize((max_px, max(1, int(max_px / target))), Image.LANCZOS)
@@ -391,15 +497,15 @@ def _cover_crop(path: str, w_mm: float, h_mm: float, dpi: int = 300, fade=None):
     return ImageReader(buf), im
 
 
-def draw_image_cover(c: Canvas, path: str, x, y, w, h, fade=None) -> dict | bool:
+def draw_image_cover(c: Canvas, image: Art, x, y, w, h, fade=None) -> dict | bool:
     """Fill the box (points) with the image, cropping to fit. Returns False if no
     image, else the canvas's record of it (set its "veil" to the colour drawn over it)."""
-    got = _cover_crop(path, round(w / mm, 1), round(h / mm, 1), fade=fade)
+    got = _cover_crop(image.path, round(w / mm, 1), round(h / mm, 1), fade=fade, crop=image.crop)
     if got is None:
         return False
     img, im = got
     c.drawImage(img, x, y, w, h)
-    rec = {"im": im, "rect": (x, y, w, h), "m": tuple(c._currentMatrix), "veil": None}
+    rec = {"im": im, "rect": (x, y, w, h), "m": tuple(c._currentMatrix), "veil": None, "art": image}
     if c._dd_bgs is None:
         c._dd_bgs = []
     c._dd_bgs.append(rec)
@@ -466,6 +572,7 @@ ELEMENT_LABELS = {
     "text_bar": "Text bar", "arc_top": "Bar behind title", "arc_bottom": "Bar behind artist",
     "title": "Title", "artist": "Artist", "ring": "Accent ring", "number": "Disc number",
     "subtitle": "Disc title", "tracks": "Track list",
+    "page.heading": "Heading", "page.text": "Text",
     "tray_in.art": "Artwork", "tray_in.title": "Title",
 }
 SCOPE_LABELS = {
@@ -479,7 +586,7 @@ def element_label(eid: str) -> tuple[str, str]:
     """('Track list', 'Tray card') for 'tray/back.tracklist'."""
     scope, _, name = eid.rpartition("/")
     base = scope.split(":")[0]
-    where = SCOPE_LABELS.get(base, base)
+    where = f"Booklet page {base[9:]}" if base.startswith("booklet_p") else SCOPE_LABELS.get(base, base)
     if ":" in scope:
         where += {"left": ", left spine", "right": ", right spine"}.get(scope.split(":")[1], "")
     return ELEMENT_LABELS.get(name, name), where
@@ -500,10 +607,13 @@ class _El:
         self.effect_color = _col(es.effect_color) if es.effect_color else None
         self.box_shape = es.box_shape if es.box_shape in ("rounded", "square") else ""
         self.ring = None        # (x, y, inner, outer radius), page points, if it is a ring or part of one
-        self.fx = None          # (effect, colour, square) of a patch effect its text asked for
+        self.fx = None          # the patch effect its text asked for (see _draw_patch)
         self.fx_size = 0.0      # the largest such text, page points
         self.fx_boxes = []      # that text's boxes, page points
         self.fx_arcs = []       # and its curved bands (see Canvas._patch_text)
+        self.has_text = False
+        self.mark = 0           # where its drawing starts in the canvas's _code
+        self.line_boxes = []    # boxes that go under all its text: (matrix, rect, radius, colour)
 
     def color(self, default):
         """The colour for a non-text part (a line, a ring): the element's own if it has one."""
@@ -524,7 +634,12 @@ def element(c: "Canvas", ctx: "Ctx", name: str, x: float, y: float):
     parent_els = c._dd_els or []
     c._dd_els = parent_els + [el]
     c.saveState()
-    mark = len(c._code)
+    el.mark = len(c._code)
+    state = {k: c.__dict__[k] for k in c.STATE_ATTRIBUTES}
+    state["_extgstate"] = c._extgstate.pushCopy()
+    if c._dd_text is None:
+        c._dd_text = {}
+    panel = (scope, name.split(".")[0] if "." in name else "")
     try:
         if es.dx or es.dy:   # mm in the piece's frame -> the current coordinates
             fa, fb, fc, fd = (getattr(c, "_dd_frame", None) or (1, 0, 0, 1, 0, 0))[:4]
@@ -539,15 +654,31 @@ def element(c: "Canvas", ctx: "Ctx", name: str, x: float, y: float):
         yield el
     finally:
         if es.hidden:
-            del c._code[mark:]          # drawn only to measure it: leave it out of the page
+            del c._code[el.mark:]          # drawn only to measure it: leave it out of the page
         c.restoreState()
         c._dd_els = parent_els
-        if el.fx and not es.hidden:     # one patch behind all the element's text, under it
+        if (el.fx or el.line_boxes) and not es.hidden:
+            # behind all the element's text. With a wider margin it could reach the text drawn
+            # before this element too, so then it goes under all the panel's text.
+            at, now = el.mark, {k: c.__dict__[k] for k in c.STATE_ATTRIBUTES}
+            if (es.effect_mx > 0 or es.effect_my > 0) and panel in c._dd_text:
+                at, before = c._dd_text[panel]
+                c.__dict__.update(before, _extgstate=before["_extgstate"].pushCopy())
             end = len(c._code)
-            _draw_patch(c, el.fx, el.fx_size, el.fx_boxes, el.fx_arcs)
+            if el.fx:
+                _draw_patch(c, el.fx, el.fx_size, el.fx_boxes, el.fx_arcs)
+            for m, rect, radius, col in el.line_boxes:
+                c._line_box(rect, radius, col, m)
+            c.__dict__.update(now)
             patch = c._code[end:]
             del c._code[end:]
-            c._code[mark:mark] = patch
+            c._code[at:at] = patch
+            for other in parent_els:    # what starts after it has moved along
+                if other.mark > at:
+                    other.mark += len(patch)
+            c._dd_text = {k: (i + len(patch) if i > at else i, st) for k, (i, st) in c._dd_text.items()}
+        if el.has_text and not parent_els:
+            c._dd_text.setdefault(panel, (el.mark, state))
         if parent_els and el.box:       # a nested element is part of its parent's box too
             for px, py in ((el.box[0], el.box[1]), (el.box[2], el.box[3])):
                 parent_els[-1].extend(px, py)
@@ -957,11 +1088,19 @@ def _art_under(c: Canvas, x0, y1, size, res, blur_px):
     return Image.merge("RGB", bands), cov
 
 
+def _arc_ext(a0, a1, r, th, pad, mx, square):
+    """How much further than its text (from a0 to a1) a band of thickness th goes at each
+    end, radians, with the extra side margin mx. Round caps pad the ends by th / 2 themselves."""
+    ext = max(0.0, pad + mx) if square else max(-th / 2, mx)
+    return min(max(ext / r, -(a1 - a0) / 2), math.pi - (a1 - a0) / 2)
+
+
 def _draw_patch(c: Canvas, fx, size, boxes, arcs):
-    """Draw a frosted, blur or scrim patch (fx = (effect, colour, square corners, strength))
+    """Draw a frosted, blur or scrim patch (fx = (effect, colour, square corners, strength,
+    extra margins (sides, top and bottom) in page points, text is turned 90 degrees))
     behind text of the given size (page points) covering boxes (x0, y0, x1, y1) and
     curved bands (cx, cy, radius, thickness, a0, a1): all in page points."""
-    effect, ecol, square, k = fx
+    effect, ecol, square, k, (mx, my), turned = fx
     if not boxes and not arcs or k <= 0:
         return
     ecol = ecol or Color(0, 0, 0)
@@ -970,15 +1109,20 @@ def _draw_patch(c: Canvas, fx, size, boxes, arcs):
     if boxes:
         bx0, by0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
         bx1, by1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
-        if effect == "frosted":   # the same padding as the box effect
-            bx0, bx1, by0, by1 = bx0 - pad, bx1 + pad, by0 - pad * 0.6, by1 + pad * 0.6
-        else:
-            bx0, bx1, by0, by1 = bx0 - pad * 0.45, bx1 + pad * 0.45, by0 - pad * 0.45, by1 + pad * 0.45
+        # frosted: the same padding as the box effect
+        px, py = (pad, pad * 0.6) if effect == "frosted" else (pad * 0.45, pad * 0.45)
+        ex, ey = (my, mx) if turned else (mx, my)
+        px, py = max(0.0, px + ex), max(0.0, py + ey)
+        bx0, bx1, by0, by1 = bx0 - px, bx1 + px, by0 - py, by1 + py
     pts = [(bx0, by0), (bx1, by1)] if boxes else []
+    bands = []      # the arcs with their padding: thicker, and longer at the ends
     for cx, cy, r, th, a0, a1 in arcs:
-        th = th + (pad * 1.2 if effect == "frosted" else pad * 0.9)
-        for k in range(33):
-            t = a0 + (a1 - a0) * k / 32
+        th = min(th + max(0.0, (pad * 1.2 if effect == "frosted" else pad * 0.9) + 2 * my), 2 * r)
+        ext = _arc_ext(a0, a1, r, th, pad, mx, square)
+        bands.append((cx, cy, r, th, a0 - ext, a1 + ext))
+        cap = 0.0 if square else th / 2 / r
+        for i in range(65):
+            t = a0 - ext - cap + (a1 - a0 + 2 * (ext + cap)) * i / 64
             for rr in (r - th / 2, r + th / 2):
                 pts.append((cx + rr * math.cos(t), cy + rr * math.sin(t)))
     edge = feather * 1.6 + 1
@@ -997,12 +1141,9 @@ def _draw_patch(c: Canvas, fx, size, boxes, arcs):
         (ux0, uy0), (ux1, uy1) = to(bx0, by1), to(bx1, by0)
         radius = 0 if (square and effect == "frosted") else min(pad * 0.9 * res * ss, (uy1 - uy0) / 2)
         dr.rounded_rectangle((ux0, uy0, ux1, uy1), radius=radius, fill=255)
-    for cx, cy, r, th, a0, a1 in arcs:
-        th = th + (pad * 1.2 if effect == "frosted" else pad * 0.9)
+    for cx, cy, r, th, lo, hi in bands:
         ux, uy = to(cx, cy)
         ro, w_px = (r + th / 2) * res * ss, th * res * ss
-        ext = pad / r if square else 0.0
-        lo, hi = a0 - ext, a1 + ext
         dr.arc((ux - ro, uy - ro, ux + ro, uy + ro), -math.degrees(hi), -math.degrees(lo),
                fill=255, width=max(1, round(w_px)))
         if not square:   # round ends
@@ -1041,9 +1182,7 @@ def _draw_patch(c: Canvas, fx, size, boxes, arcs):
     im = rgb.convert("RGBA")
     im.putalpha(alpha)
     c.saveState()
-    a, b, cc, d, e, f = c._currentMatrix   # back to page coordinates
-    det = a * d - b * cc or 1.0
-    c.transform(d / det, -b / det, -cc / det, a / det, (cc * f - d * e) / det, (b * e - a * f) / det)
+    c._to_page()
     c.drawImage(ImageReader(im), X0, Y0, X1 - X0, Y1 - Y0, mask="auto")
     c.restoreState()
 
@@ -1100,7 +1239,7 @@ def panel_front(c: Canvas, ctx: Ctx, x, y, w, h, bleed_edges=(True, True, True, 
         bgc = ctx.bg
         rgb = (int(bgc.red * 255), int(bgc.green * 255), int(bgc.blue * 255))
         fade = (rgb, min(0.88, p.style.image_dim + 0.4), (34 * mm + (y - by)) / bh, 0)
-    has_img = bool(p.images.front) and draw_image_cover(c, p.images.front, bx, by, bw, bh, fade=fade)
+    has_img = bool(p.images.front) and draw_image_cover(c, art(p, "front"), bx, by, bw, bh, fade=fade)
     m = 8 * mm
     if not has_img:
         # typographic cover
@@ -1355,7 +1494,7 @@ def panel_booklet_back(c: Canvas, ctx: Ctx, x, y, w, h):
     """Outside back of the booklet (left half of the outside spread)."""
     p = ctx.p
     bio = p.bio.strip() if p.style.show_bio else ""
-    _art_background(c, ctx, p.images.inside or p.images.back, x, y, w, h,
+    _art_background(c, ctx, art(p, "inside", "back"), x, y, w, h,
                     (True, True, False, True), max(p.style.image_dim, 0.62 if bio else 0.4))
     m = 9 * mm
     if bio:
@@ -1453,7 +1592,7 @@ def piece_single_back(ctx):
     def draw(c):
         p = ctx.p
         _fill_bg(c, ctx, FRONT_W * mm, FRONT_H * mm)
-        panel_back_info(c, ctx, 0, 0, FRONT_W * mm, FRONT_H * mm, image=p.images.inside,
+        panel_back_info(c, ctx, 0, 0, FRONT_W * mm, FRONT_H * mm, image=art(p, "inside"),
                         tracklist=True, credits=bool(p.credits))
     return Piece("standard_front", f"Card back: {_album_name(ctx.p)}", FRONT_W, FRONT_H, draw, side2=True,
                  scope="card_back")
@@ -1482,10 +1621,107 @@ def piece_booklet_inside(ctx):
                                  edges=(True, True, False, True),
                                  spill=spill_height(ctx, FRONT_W * mm, FRONT_H * mm))
         panel_credits(c, ctx, FRONT_W * mm, 0, FRONT_W * mm, FRONT_H * mm,
-                      image=p.images.inside, tracks=tracks)
+                      image=art(p, "inside"), tracks=tracks)
     return Piece("standard_front", "Standard case booklet - INSIDE (print on the back of the OUTSIDE page)",
                  2 * FRONT_W, FRONT_H, draw, folds=(FRONT_W,), side2=True,
                  scope="booklet_in")
+
+
+# Longer booklets: every sheet is folded once and makes four pages, the sheets one inside the
+# other. Pages 1 to 3 and the last are as in the four-page booklet; those between are the
+# project's own (Project.booklet).
+
+def booklet_length(p: Project) -> int:
+    """The booklet's number of pages (0: the project has none)."""
+    o = p.output
+    return p.booklet_pages if "standard_front" in o.pieces and o.standard_front != "single" else 0
+
+
+PAGE_M = 9 * mm
+
+
+def _page_text_room(pg, w, h) -> tuple[float, float]:
+    return w - 2 * PAGE_M, h - 2 * PAGE_M - (11 * 1.9 if pg.heading.strip() else 0)
+
+
+def page_text_fits(p: Project, pg) -> bool:
+    """An added page's text fits at the smallest size it may shrink to."""
+    w, h = _page_text_room(pg, FRONT_W * mm, FRONT_H * mm)
+    reg = Ctx(p).reg
+    lines = sum(len(simpleSplit(ln, reg, 5.0, w)) if ln.strip() else 1 for ln in pg.text.strip().splitlines())
+    return lines * 5.0 * 1.35 <= h
+
+
+def panel_page(c: Canvas, ctx: Ctx, pg, x, y, w, h, edges):
+    """An added booklet page: its picture over all of it, darkened only if there's text on it."""
+    heading, text = pg.heading.strip(), pg.text.strip()
+    _art_background(c, ctx, Art(pg.image, tuple(pg.crop)), x, y, w, h, edges,
+                    max(ctx.p.style.image_dim, 0.6) if heading or text else 0)
+    top = y + h - PAGE_M
+    tw, room = _page_text_room(pg, w, h)
+    if heading:
+        s = fit_size(heading, ctx.bold, 11, tw)
+        with element(c, ctx, "page.heading", x + PAGE_M, top - 11):
+            c.setFillColor(ctx.accent)
+            c.setFont(ctx.bold, s)
+            c.drawString(x + PAGE_M, top - 11, heading)
+        top -= 11 * 1.9
+    if text:
+        with element(c, ctx, "page.text", x + PAGE_M, top):
+            draw_paragraphs(c, ctx, text.splitlines(), x + PAGE_M, top, tw, room, max_size=9, min_size=5,
+                            leading=1.35)
+
+
+def _inside_tracks(c: Canvas, ctx: Ctx):
+    """Page 2, the track list; returns the tracks that go on on page 3."""
+    return panel_back_info(c, ctx, 0, 0, FRONT_W * mm, FRONT_H * mm, tracklist=True,
+                           edges=(True, True, False, True), spill=spill_height(ctx, FRONT_W * mm, FRONT_H * mm))
+
+
+def _booklet_page(c: Canvas, ctx: Ctx, n: int):
+    """Page *n* on its half of a sheet: even pages are on the left, odd ones on the right."""
+    p, b, left = ctx.p, ctx.bleed, n % 2 == 0
+    w, h = FRONT_W * mm, FRONT_H * mm
+    x, edges = (0, (True, True, False, True)) if left else (w, (False, True, True, True))
+    last = booklet_length(p)
+    c.saveState()
+    path = c.beginPath()
+    path.rect(-b if left else w, -b, w + b, h + 2 * b)
+    c.clipPath(path, stroke=0, fill=0)
+    c._dd_scope = "booklet_out" if n in (1, last) else "booklet_in" if n <= 3 else f"booklet_p{n}"
+    if n == 1:
+        panel_front(c, ctx, x, 0, w, h, bleed_edges=edges)
+    elif n == last:
+        panel_booklet_back(c, ctx, x, 0, w, h)
+    elif n == 2:
+        _inside_tracks(c, ctx)
+    elif n == 3:        # page 2 is on another sheet: lay it out to see what goes on here
+        scratch = Canvas(io.BytesIO())
+        scratch._dd_scope = c._dd_scope
+        panel_credits(c, ctx, x, 0, w, h, image=art(p, "inside"), tracks=_inside_tracks(scratch, ctx))
+    else:
+        panel_page(c, ctx, p.booklet_page(n), x, 0, w, h, edges)
+    c.restoreState()
+
+
+def piece_booklet_pages(ctx, left: int, right: int, side2=False):
+    """Two pages side by side: as they are read, or as they share a sheet."""
+    def draw(c):
+        _fill_bg(c, ctx, 2 * FRONT_W * mm, FRONT_H * mm)
+        _booklet_page(c, ctx, left)
+        _booklet_page(c, ctx, right)
+    return Piece("standard_front", f"Booklet pages {left} and {right} (240 × 120 mm, fold in half)",
+                 2 * FRONT_W, FRONT_H, draw, folds=(FRONT_W,), side2=side2,
+                 note="" if side2 else "Print the next page on the back. Fold the sheets together, lowest pages outside.")
+
+
+def booklet_sheets(ctx) -> list[Piece]:
+    """The booklet as it prints: each sheet's outside, then its inside."""
+    n = booklet_length(ctx.p)
+    if n <= 4:
+        return [piece_booklet_outside(ctx), piece_booklet_inside(ctx)]
+    return [pc for k in range(0, n // 2, 2) for pc in (
+        piece_booklet_pages(ctx, n - k, 1 + k), piece_booklet_pages(ctx, 2 + k, n - 1 - k, side2=True))]
 
 
 def piece_tray(ctx):
@@ -1493,7 +1729,7 @@ def piece_tray(ctx):
         p = ctx.p
         W, H, S = TRAY_W * mm, TRAY_H * mm, TRAY_SPINE * mm
         _fill_bg(c, ctx, W, H)
-        panel_back_info(c, ctx, S, 0, W - 2 * S, H, image=p.images.back,
+        panel_back_info(c, ctx, S, 0, W - 2 * S, H, image=art(p, "back"),
                         credits=p.style.tray_credits and bool(p.credits), details=p.style.tray_track_credits,
                         edges=(False, True, False, True))
         _spine(c, ctx, 0, 0, S, H, 90, "left")
@@ -1504,10 +1740,6 @@ def piece_tray(ctx):
                  TRAY_W, TRAY_H, draw, folds=(TRAY_SPINE, TRAY_W - TRAY_SPINE), scope="tray")
 
 
-def tray_inside_image(p: Project) -> str:
-    return p.images.tray_inside or p.images.inside or p.images.front
-
-
 def piece_tray_back(ctx):
     """The inside of the tray card: under the disc, seen through a clear tray and a clear
     or printed disc. Art over the whole card (spines too: they show at the tray's edges)."""
@@ -1515,7 +1747,7 @@ def piece_tray_back(ctx):
         p = ctx.p
         W, H, b = TRAY_W * mm, TRAY_H * mm, ctx.bleed
         _fill_bg(c, ctx, W, H)
-        img = tray_inside_image(p)
+        img = art(p, "tray_inside", "inside", "front")
         with element(c, ctx, "tray_in.art", 0, 0):
             if img:
                 draw_image_cover(c, img, -b, -b, W + 2 * b, H + 2 * b)
@@ -1537,7 +1769,7 @@ def piece_slim(ctx):
     def draw(c):
         p = ctx.p
         _fill_bg(c, ctx, SLIM_W * mm, SLIM_H * mm)
-        panel_back_info(c, ctx, 0, 0, FRONT_W * mm, FRONT_H * mm, image=p.images.back,
+        panel_back_info(c, ctx, 0, 0, FRONT_W * mm, FRONT_H * mm, image=art(p, "back"),
                         credits=bool(p.credits), edges=(True, True, False, True))
         panel_front(c, ctx, FRONT_W * mm, 0, FRONT_W * mm, FRONT_H * mm,
                     bleed_edges=(False, True, True, True))
@@ -1552,7 +1784,7 @@ def insert_pieces(ctx: Ctx, keys: list[str]) -> list[Piece]:
     out = []
     p = ctx.p
     if "standard_front" in keys and p.output.standard_front != "single":
-        out += [piece_booklet_outside(ctx), piece_booklet_inside(ctx)]
+        out += booklet_sheets(ctx)
     if "standard_tray" in keys:
         out.append(piece_tray(ctx))
     if "slim" in keys:
@@ -1595,6 +1827,7 @@ def _draw_piece_at(c: Canvas, ctx: Ctx, piece: Piece, x, y, crop=True, top=True,
     path.rect(-b, -b, w + 2 * b, h + 2 * b)
     c.clipPath(path, stroke=0, fill=0)
     c._dd_scope, c._dd_frame = piece.scope, c._currentMatrix
+    c._dd_text = {}
     try:
         piece.draw(c)
     finally:
@@ -1632,7 +1865,7 @@ def _cut_page(c: Canvas, W, H, label: str):
     draw_regmarks(c, W, H)
     c.setFillColor(Color(0.35, 0.35, 0.35))
     c.setFont("Helvetica", 7)
-    text = f"Page {c.getPageNumber()} · {label} · Print & Cut: black square at top-left on the mat"
+    text = f"{label} · Print & Cut: black square at top-left on the mat"
     while c.stringWidth(text, "Helvetica", 7) > (W - 70) * mm and len(text) > 20:
         text = text[:-2]
     # 10 mm down: inside the G620's top margin for photo paper (up to 8 mm), level
@@ -1692,7 +1925,7 @@ def layout_inserts(c: Canvas, ctx: Ctx, pieces: list[Piece]):
         c._dd_page_label = names
         if any(pc.side2 for pc in group):
             c._dd_page_side, c._dd_page_flip = "back", "short"
-        elif any(pc.scope == "booklet_out" for pc in group):
+        elif booklet:
             c._dd_page_side, c._dd_page_flip = "front", "short"
         if not any(pc.side2 for pc in group):
             _cut_page(c, W, H, names)
@@ -1706,7 +1939,7 @@ def _short_title(pc: Piece) -> str:
             "Standard case booklet - INSIDE": "Booklet inside"}.get(t, t)
 
 
-def layout_sheets(c: Canvas, items: list[tuple["Ctx", Piece, Piece | None]]):
+def layout_sheets(c: Canvas, items: list[tuple["Ctx", Piece, Piece | None]], paper=""):
     """Single front cards, tray cards and slim inserts packed onto as few sheets as fit,
     in order: as many as fit stacked on a page (portrait if they fit across it, else
     landscape). Pieces with a back (a card's track list) get a back page after their
@@ -1714,7 +1947,7 @@ def layout_sheets(c: Canvas, items: list[tuple["Ctx", Piece, Piece | None]]):
     if not items:
         return
     out = items[0][0].p.output
-    pw, ph = PAPER.get(out.paper, PAPER["letter"])
+    pw, ph = PAPER.get(paper or out.paper, PAPER["letter"])
     cut = getattr(c, "_dd_cut", False)
     crop = out.crop_marks and not cut
     bleed = out.bleed_mm
@@ -1883,10 +2116,12 @@ def _arc_text(c: Canvas, text, font, size, cx, cy, radius, top=True):
         mid = radius + size * 0.24 if top else radius - size * 0.24   # the letters' middle
         c.saveState()
         c.setStrokeColor(ecol)
-        c.setLineWidth(size * 0.98 + pad * 1.2)
+        mx, my = (v / c._page_scale() for v in c._effect_margins())
+        th = min(size * 0.98 + max(0.0, pad * 1.2 + 2 * my), 2 * mid)
+        c.setLineWidth(th)
         square = c._box_square()
         c.setLineCap(0 if square else 1)
-        ext = pad / mid if square else 0.0   # round caps pad the ends themselves
+        ext = _arc_ext(0, total, mid, th, pad, mx, square)
         a0, a1 = (start - total - ext, start + ext) if top else (start - ext, start + total + ext)
         arc = c.beginPath()
         arc.arc(cx - mid, cy - mid, cx + mid, cy + mid, math.degrees(a0), math.degrees(a1 - a0))
@@ -1932,11 +2167,12 @@ def draw_disc_label(c: Canvas, ctx: Ctx, disc: Disc, cx, cy,
     c.clipPath(path, stroke=0, fill=0, fillMode=FILL_EVEN_ODD)  # ring
     c.setFillColor(ctx.bg)
     c.rect(cx - Rb, cy - Rb, 2 * Rb, 2 * Rb, stroke=0, fill=1)
-    img = p.images.disc or p.images.front
+    img = art(p, "disc", "front")
     if img:         # as bright as on the cover: no darkening
         draw_image_cover(c, img, cx - Rb, cy - Rb, 2 * Rb, 2 * Rb)
     scope, frame = getattr(c, "_dd_scope", ""), getattr(c, "_dd_frame", None)
     c._dd_scope, c._dd_frame = "disc", c._currentMatrix
+    c._dd_text = {}
     try:
         _disc_elements(c, ctx, disc, cx, cy, R, r_hole)
     finally:
@@ -2492,17 +2728,20 @@ def render_pdf(projects, out, pieces: list[str] | None = None, outlines=False, l
     if booklets:      # each side of the booklet on its own page, for two-sided printing
         layout_inserts(c, ctxs[0], booklets)
         did = True
-    items = []        # everything else shares sheets where it fits
+    items = []        # the rest shares sheets where it fits, unless it has its own paper
     if single:
         items += [(cx, piece_front_single(cx), piece_single_back(cx) if o.single_back else None)
                   for cx in ctxs]
-    if "standard_tray" in keys:
-        items += [(cx, piece_tray(cx), piece_tray_back(cx) if o.tray_back else None) for cx in ctxs]
+    trays = [(cx, piece_tray(cx), piece_tray_back(cx) if o.tray_back else None) for cx in ctxs] \
+        if "standard_tray" in keys else []
+    if trays and shares_sheets(o, keys):
+        items, trays = items + trays, []
     if "slim" in keys:
         items += [(cx, piece_slim(cx), None) for cx in ctxs]
-    if items:
-        layout_sheets(c, items)
-        did = True
+    for group, paper in ((items, o.paper), (trays, o.tray_paper)):
+        if group:
+            layout_sheets(c, group, paper)
+            did = True
     if "disc_labels" in keys:
         layout_disc_labels(c, ctxs, outline=outlines)
         did = True
@@ -2514,21 +2753,59 @@ def render_pdf(projects, out, pieces: list[str] | None = None, outlines=False, l
 
 
 # ------------------------------------------------------------------ print jobs
-# What prints goes out as three jobs, one per kind of media, each to its own printer:
-# the inserts (photo paper or card stock), Avery 8692 disc labels, and printable discs.
+# What prints goes out as a job for each kind of media, each with its own printer and paper: the
+# front (booklet, front card or slim insert), the tray card, Avery 8692 disc labels, and
+# printable discs. "inserts" is the first two in one PDF, on the same sheets: what is cut out.
 JOBS = {
-    "inserts": "Inserts",
-    "labels": "Disc labels",
-    "discs": "Printable discs",
+    "front": "Booklet",
+    "tray": "Tray Card",
+    "labels": "Disc Labels",
+    "discs": "Disc",
 }
 INSERT_PIECES = ("standard_front", "standard_tray", "slim")
 
 
 def job_pieces(proj: Project, job: str) -> list[str]:
-    """The pieces a job prints (inserts: the ones switched on)."""
+    """The pieces a job prints: the inserts that are switched on."""
+    on = [k for k in proj.output.pieces if k in INSERT_PIECES]
     if job == "inserts":
-        return [k for k in proj.output.pieces if k in INSERT_PIECES]
+        return on
+    if job in ("front", "tray"):
+        tray = [] if shares_sheets(proj.output, on) else [k for k in on if k == "standard_tray"]
+        return tray if job == "tray" else [k for k in on if k not in tray]
     return ["disc_labels"] if job == "labels" else []
+
+
+def shares_sheets(out, keys=None) -> bool:
+    """The tray card prints with the single front card, sharing a sheet and its paper."""
+    return out.share_sheets and out.standard_front == "single" and out.tray_paper in ("", out.paper) and \
+        {"standard_front", "standard_tray"} <= set(out.pieces if keys is None else keys)
+
+
+def job_name(proj: Project, job: str) -> str:
+    if job == "inserts":
+        return "Inserts"
+    if job == "front":
+        on = job_pieces(proj, job)
+        name = "Slim Insert" if "slim" in on else "Front Card" if proj.output.standard_front == "single" else "Booklet"
+        return f"{name} and Tray Card" if "standard_tray" in on else name
+    return JOBS[job]
+
+
+def front_page_count(proj: Project) -> int:
+    """How many pages of the inserts PDF are the front job's: the tray card's follow them."""
+    on = job_pieces(proj, "front")
+    if not on:
+        return 0
+    if "standard_tray" in on:
+        return 10 ** 6
+    return booklet_length(proj) // 2 or (2 if "standard_front" in on and proj.output.single_back else 1)
+
+
+def project_jobs(proj: Project) -> list[str]:
+    """The jobs this project has: the inserts that are switched on, and its kind of disc."""
+    return [j for j in ("front", "tray") if job_pieces(proj, j)] + \
+        ["discs" if proj.output.disc_kind == "printed" else "labels"]
 
 
 @one_at_a_time
@@ -2542,9 +2819,7 @@ def render_job(projects, job: str, out, hits: list | None = None, pages: list | 
         render_disc_pdf(projs, out, outlines=preview, tone=0 if preview else None, hits=hits, pages=pages,
                         copies=1 if preview else None)
         return
-    keys = job_pieces(projs[0], job) if job == "inserts" else ["disc_labels"]
-    if job == "labels" and preview:
-        keys = ["disc_labels"]
+    keys = job_pieces(projs[0], job)
     # the preview outlines both label positions, so an empty one shows
     render_pdf(projs, out, pieces=keys, hits=hits, pages=pages, outlines=preview and job == "labels")
 
@@ -2610,6 +2885,9 @@ def _render_preview(proj, key, batch, buf, canvas, ctx_of, album):
         pieces = [piece_booklet_outside(ctx)]
     elif key == "booklet_inside":
         pieces = [piece_booklet_inside(ctx)]
+    elif key.startswith("booklet_"):
+        n = int(key[8:])
+        pieces = [piece_booklet_pages(ctx, n, n + 1)]
     elif key == "card_front":
         pieces = [piece_front_single(ctx)]
     elif key == "card_back":
@@ -2636,11 +2914,11 @@ def _render_preview(proj, key, batch, buf, canvas, ctx_of, album):
 
 
 def preview_keys(proj: Project, n_albums: int = 1) -> list[tuple[str, str]]:
-    """(key, label) pairs the GUI can preview: what fits the chosen case and disc
-    (everything, where none was chosen)."""
+    """(key, label) pairs the GUI can preview and print: the pieces that are
+    switched on, and the project's kind of disc."""
     o = proj.output
     keys = []
-    if o.case_type == "slim":
+    if "standard_front" not in o.pieces:
         pass
     elif o.standard_front == "single":
         keys.append(("card_front", "Front card"))
@@ -2652,14 +2930,15 @@ def preview_keys(proj: Project, n_albums: int = 1) -> list[tuple[str, str]]:
                 keys.append(("card_back_sheet", "Card back sheet (both albums)"))
     else:
         keys += [("booklet_outside", "Booklet outside"), ("booklet_inside", "Booklet inside")]
-    if o.case_type != "slim":
+        keys += [(f"booklet_{n}", f"Pages {n}–{n + 1}") for n in range(4, booklet_length(proj), 2)]
+    if "standard_tray" in o.pieces:
         keys.append(("standard_tray", "Tray card"))
         if o.tray_back:
             keys.append(("tray_back", "Tray card inside"))
-    if o.case_type in ("", "slim"):
+    if "slim" in o.pieces:
         keys.append(("slim", "Slim insert"))
-    if o.disc_kind != "printed":
+    if o.disc_kind == "printed":
+        keys.append(("disc_print", "Disc"))
+    else:
         keys.append(("disc_labels", "Disc labels (both albums)" if n_albums > 1 else "Disc labels"))
-    if o.disc_kind != "label":
-        keys.append(("disc_print", "Printable disc"))
     return keys

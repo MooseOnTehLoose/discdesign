@@ -22,14 +22,16 @@ from gi.repository import Adw, Gdk, Gio, GLib, GObject, Graphene, Gsk, Gtk, Pang
 
 from . import __version__  # noqa: E402
 from .fonts import GENERIC, families  # noqa: E402
-from .model import CASES, Output, Disc, ElementStyle, Project, Style, Track, apply_case, fmt_time  # noqa: E402
+from .model import BOOKLET_SIZES, CASES, Output, Disc, ElementStyle, Project, Style, Track, apply_case, fmt_time  # noqa: E402
 from . import shortcuts  # noqa: E402
 from .settings import (MACHINE_FIELDS, OWN_STYLE, AppSettings, delete_design, list_designs, load_design,  # noqa: E402
                        save_design)
 from .render import (one_at_a_time, RENDER_LOCK, DISC_INNER_RANGE, DISC_MEDIA, DISC_OUTER_RANGE, DISC_TYPES, PIECES, apply_disc_type, disc_type_of, calibration_page,  # noqa: E402
                      disc_geometry, disc_test_page, duplex_test, element_label, preview_keys, simulate_disc,
                      render_disc_pdf, render_pdf, render_preview_pdf, render_job, render_job_preview,
-                     INSERT_PIECES, JOBS, job_pieces, DISC_CHOICES, apply_disc_choice, disc_choice)
+                     INSERT_PIECES, JOBS, job_pieces, project_jobs, job_name, shares_sheets,
+                     front_page_count, page_text_fits, art_frames, page_frame, crop_box, DISC_CHOICES, apply_disc_choice, disc_choice)
+from .cropper import CropDialog  # noqa: E402
 from .preferences import Preferences, accel_text  # noqa: E402
 from .wizard import NewProjectWizard  # noqa: E402
 
@@ -292,6 +294,15 @@ viewswitcher.main-tabs button.toggle:checked:hover {
   background-color: color-mix(in srgb, var(--accent-bg-color) 90%, var(--accent-fg-color)); }
 viewswitcher.main-tabs button.toggle:checked:active {
   background-color: color-mix(in srgb, var(--accent-bg-color) 80%, var(--accent-fg-color)); }
+.track-line entry:not(:focus-within):not(:hover) { background-color: transparent; }
+.track-row:hover { background-color: color-mix(in srgb, currentColor 4%, transparent); }
+.track-row button { min-width: 28px; min-height: 28px; padding: 0 2px; }
+.track-row button.track-samples { padding: 0 8px; font-weight: normal; }
+.track-row .count { font-size: smaller; padding: 1px 7px; border-radius: 99px;
+  background-color: color-mix(in srgb, currentColor 12%, transparent); }
+.track-row textview, .track-row textview text { background-color: transparent; }
+button.art-tile { padding: 6px; }
+button.art-clear { min-width: 24px; min-height: 24px; padding: 0; }
 """
 
 PIECE_ICONS = {
@@ -301,7 +312,8 @@ PIECE_ICONS = {
     "tray_back": "image-x-generic-symbolic", "slim": "x-office-document-symbolic",
     "disc_labels": "view-paged-symbolic", "disc_print": "media-optical-symbolic",
     # print sheets
-    "inserts": "x-office-document-symbolic", "labels": "view-paged-symbolic", "discs": "media-optical-symbolic"}
+    "inserts": "x-office-document-symbolic", "front": "x-office-document-symbolic",
+    "tray": "view-list-bullet-symbolic", "labels": "view-paged-symbolic", "discs": "media-optical-symbolic"}
 
 
 class PieceBar(Gtk.ScrolledWindow):
@@ -375,6 +387,35 @@ class PieceBar(Gtk.ScrolledWindow):
             if ok:      # with a little of the next piece, to show there is more
                 x = box.get_x()
                 self.get_hadjustment().clamp_page(x - 24, x + box.get_width() + 24)
+        return False
+
+
+class GrowingText(Gtk.TextView):
+    """A wrapping text box that calls fit(height of its text) when the text or its width changes:
+    inside a scrolled window GTK only ever asks for its minimum height."""
+
+    def __init__(self, fit, **kw):
+        super().__init__(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False, **kw)
+        self._fit, self._width, self._waiting = fit, 0, False
+        self.get_buffer().connect("changed", lambda *_: self._later())
+
+    def do_size_allocate(self, width, height, baseline):
+        Gtk.TextView.do_size_allocate(self, width, height, baseline)
+        if width != self._width:
+            self._width = width
+            self._later()
+
+    def _later(self):
+        """Measure once the lines are wrapped; not during the layout itself."""
+        if not self._waiting:
+            self._waiting = True
+            GLib.idle_add(self._measure, priority=GLib.PRIORITY_LOW)
+
+    def _measure(self):
+        self._waiting = False
+        if self._width:
+            y, h = self.get_line_yrange(self.get_buffer().get_end_iter())
+            self._fit(y + h + self.get_top_margin() + self.get_bottom_margin())
         return False
 
 
@@ -458,12 +499,14 @@ def _path_of(f: Gio.File | None) -> str | None:
     return f.get_path() if f is not None else None
 
 
-def _thumbnail(path: str, size: int = 112):
-    """Small centre-cropped square texture of an image, or None."""
+def _thumbnail(path: str, size: int = 112, crop=()):
+    """Small square texture of an image, or None."""
     from PIL import Image, ImageOps
     try:
         with Image.open(path) as im:
-            im = ImageOps.fit(ImageOps.exif_transpose(im).convert("RGB"), (size, size))
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            im = im.resize((size, size), Image.Resampling.BICUBIC, box=crop_box(*im.size, 1.0, crop),
+                           reducing_gap=2.0)
     except Exception:
         return None
     return Gdk.MemoryTexture.new(size, size, Gdk.MemoryFormat.R8G8B8, GLib.Bytes.new(im.tobytes()), size * 3)
@@ -546,6 +589,11 @@ class Window(Adw.ApplicationWindow):
                                  (self.save_btn, "Save the project", "win.save")):
             header.pack_start(btn)
             self._hints.append((btn, tip, action))
+        # what the project can export (see _update_export_menu)
+        self.export_btn = Gtk.MenuButton(child=content("Export", "document-send-symbolic"), always_show_arrow=True,
+                                         tooltip_text="Export as PDF")
+        self.export_btn.add_css_class("raised")
+        header.pack_start(self.export_btn)
         menu = Gio.Menu()
         sec = Gio.Menu()
         sec.append("New Blank Project", "win.new")
@@ -563,25 +611,24 @@ class Window(Adw.ApplicationWindow):
         menu.append_section(None, sec)
         header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu,
                                        tooltip_text="Main Menu", primary=True))
-        # Print prints what the preview is showing (see _print_target); the menu has the others
-        self.print_btn = Adw.SplitButton(label="Print", action_name="win.print",
-                                         dropdown_tooltip="Other Print Jobs and Exports")
-        self.print_btn.add_css_class("raised")
-        header.pack_end(self.print_btn)
 
-        self.pages = Adw.ViewStack()
+        self.pages = Adw.ViewStack(hhomogeneous=False)      # only the Album page is wide
         self.switcher = Adw.ViewSwitcher(stack=self.pages, policy=Adw.ViewSwitcherPolicy.WIDE,
                                          css_classes=["main-tabs"])
         self.piece_bar = PieceBar(self._piece_picked)
         header.set_title_widget(self.switcher)
         # when space is short: icons over labels in the switcher, then only icons on the left
-        for width, icons in ((1640, False), (1260, True)):
+        for width, icons in ((1640, False), (1310, True)):
             bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(f"max-width: {width}sp"))
             for switcher in (self.switcher, self.piece_bar.switcher):
                 bp.add_setter(switcher, "policy",
                               GObject.Value(Adw.ViewSwitcherPolicy, Adw.ViewSwitcherPolicy.NARROW))
             for label in self._header_labels if icons else ():
                 bp.add_setter(label, "visible", False)
+            if icons:
+                self._narrow = bp           # the Album page is laid out to fit, too
+            else:
+                self._medium = bp
             self.add_breakpoint(bp)
 
         self.banner = Adw.Banner(button_label="Details")
@@ -604,21 +651,23 @@ class Window(Adw.ApplicationWindow):
         # the pieces, above both sides: what the preview shows and the Style page sets
         for edge in ("start", "end", "top", "bottom"):
             getattr(self.piece_bar, f"set_margin_{edge}")(8)
-        paned.set_end_child(self._build_preview())
+        self.preview_box = self._build_preview()
+        paned.set_end_child(self.preview_box)
         paned.set_vexpand(True)
         editor = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         editor.append(self.piece_bar)
-        editor.append(Gtk.Separator())
+        self.piece_line = Gtk.Separator()
+        editor.append(self.piece_line)
         editor.append(paned)
         self.body.add_named(editor, "editor")
 
         self._build_album_page()
-        self._build_tracks_page()
-        self._build_art_page()
         self._build_style_page()
         self._build_print_page()
         self._build_cut_page()
         self._build_burn_page()
+        self.pages.connect("notify::visible-child-name", lambda *_: self._sync_full_view())
+        self._sync_full_view()
         self._install_actions()
         self._show_editor(False)
 
@@ -629,7 +678,7 @@ class Window(Adw.ApplicationWindow):
         self.connect("close-request", self._on_close_request)
         self._loading = False
         self.dirty = False
-        self._update_print_button()
+        self._update_export_menu()
 
     # ================================================================ layout helpers
     def _page(self, name, title, icon):
@@ -640,7 +689,7 @@ class Window(Adw.ApplicationWindow):
     def _entry(self, group, title, getter, setter):
         row = Adw.EntryRow(title=title)
         row.connect("changed", lambda r: self._edit(lambda: setter(r.get_text())))
-        group.add(row)
+        (group.append if isinstance(group, Gtk.ListBox) else group.add)(row)
         self._entry_rows.append(row)
         self._loaders.append(lambda: row.set_text(getter() or ""))
         return row
@@ -699,9 +748,11 @@ class Window(Adw.ApplicationWindow):
         self._loaders.append(lambda: scale.set_value(float(getter())))
         return row
 
-    def _textview(self, group, getter, setter, height=150):
-        tv = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=10, bottom_margin=10,
-                          left_margin=12, right_margin=12, accepts_tab=False)
+    def _textview(self, group, getter, setter, height=150, most=420):
+        """A text box that grows with its text, from *height* to *most* (-1: as far as it takes)."""
+        def fit(text):
+            sw.set_min_content_height(max(height, text if most < 0 else min(text, most)))
+        tv = GrowingText(fit, top_margin=10, bottom_margin=10, left_margin=12, right_margin=12)
         buf = tv.get_buffer()
         buf.connect("changed", lambda b: self._edit(
             lambda: setter(b.get_text(b.get_start_iter(), b.get_end_iter(), False))))
@@ -730,100 +781,150 @@ class Window(Adw.ApplicationWindow):
         return sp
 
     def _build_album_page(self):
-        page = self._page("album", "Album", "media-optical-symbolic")
-        g = Adw.PreferencesGroup(title="Album")
+        """Everything about the album itself, in one page over the whole window: its details
+        beside the artwork, the tracks under them, and the texts down the right (in a narrow
+        window, below)."""
+        body = Gtk.Box(spacing=24, margin_top=18, margin_bottom=24, margin_start=18, margin_end=18)
+        self._narrow.add_setter(body, "orientation", GObject.Value(Gtk.Orientation, Gtk.Orientation.VERTICAL))
+        main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24, hexpand=True)
+        body.append(main)
+        self.album_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, child=Adw.Clamp(
+            child=body, maximum_size=1780, tightening_threshold=1780))
+        self.pages.add_titled_with_icon(self.album_scroll, "album", "Album", "media-optical-symbolic")
+        # headings in one row and contents in the next, so that both sides start and end level
+        top = Gtk.Grid(column_spacing=24, row_spacing=12)
+        self._narrow.add_setter(top, "column-spacing", 14)
+        for col, (head, content) in enumerate((self._album_details(), self._build_art())):
+            top.attach(head, col, 0, 1, 1)
+            top.attach(content, col, 1, 1, 1)
+        main.append(top)
+        main.append(self._build_tracks())
+        self.album_texts = self._album_texts()
+        body.append(self.album_texts)
+
+    def _full_view(self) -> bool:
+        """The Album or Burn page is open: nothing there is about one piece, so it has the whole
+        window, with no pieces and no preview."""
+        return getattr(self, "pages", None) is not None and \
+            self.pages.get_visible_child_name() in ("album", "burn")
+
+    def _sync_full_view(self):
+        full = self._full_view()
+        for w in (self.piece_bar, self.piece_line, self.preview_box):
+            w.set_visible(not full)
+        if not full:        # not drawn while it was hidden
+            self.schedule_preview(50)
+        self._update_export_menu()
+
+    @staticmethod
+    def _heading(title, description="", suffix=None):
+        """A heading like a preferences group's."""
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, valign=Gtk.Align.CENTER, spacing=6)
+        text.append(Gtk.Label(label=title, xalign=0, css_classes=["heading"]))
+        if description:
+            text.append(Gtk.Label(label=description, xalign=0, wrap=True, css_classes=["dim-label"]))
+        box = Gtk.Box(spacing=6)
+        box.append(text)
+        if suffix:
+            box.append(suffix)
+        return box
+
+    def _album_details(self):
+        """(heading, the details' boxes)"""
         self.lookup_btn = Gtk.Button(label="Look Up Online", valign=Gtk.Align.CENTER,
                                      action_name="win.lookup",
                                      tooltip_text="Fill in credits, samples and an artist biography "
                                                   "from MusicBrainz and Wikipedia")
         ws_menu = Gio.Menu()
         ws_menu.append("Paste Samples from WhoSampled…", "win.paste-samples")
-        ws = Adw.SplitButton(label="Find Samples on WhoSampled", valign=Gtk.Align.CENTER,
+        ws = Adw.SplitButton(label="Find Samples", valign=Gtk.Align.CENTER,
                              action_name="win.find-samples", menu_model=ws_menu,
                              tooltip_text="Open the album's page on WhoSampled in your browser, and a "
                                           "window to paste it into: select all on the page, copy, paste")
         buttons = Gtk.Box(spacing=6)
         buttons.append(ws)
         buttons.append(self.lookup_btn)
-        g.set_header_suffix(buttons)
-        page.add(g)
+        buttons.set_valign(Gtk.Align.CENTER)
+        grid = Gtk.Grid(column_homogeneous=True, column_spacing=10, row_spacing=10, hexpand=True,
+                        valign=Gtk.Align.START)
+        for i, (key, title) in enumerate([("title", "Album Title"), ("artist", "Artist"), ("year", "Year"),
+                                          ("genre", "Genre"), ("label", "Record Label"),
+                                          ("catalog", "Catalog Number")]):
+            cell = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"], hexpand=True)
+            self._entry(cell, title, lambda k=key: getattr(self.proj, k),
+                        lambda v, k=key: setattr(self.proj, k, v))
+            grid.attach(cell, i % 2, i // 2, 1, 1)
+        return self._heading("Album", suffix=buttons), grid
+
+    def _album_texts(self):
+        """The credits, notes and so on: one column, or two rows of three in a narrow window."""
         p = lambda: self.proj
-        for key, title in [("title", "Album Title"), ("artist", "Artist"), ("year", "Year"),
-                           ("genre", "Genre"), ("label", "Record Label"), ("catalog", "Catalog Number")]:
-            self._entry(g, title, lambda k=key: getattr(p(), k), lambda v, k=key: setattr(p(), k, v))
-        g = Adw.PreferencesGroup(title="Credits",
-                                 description="One credit per line. Printed in the booklet and slim insert.")
-        page.add(g)
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24, hexpand=False, width_request=360)
+        self._medium.add_setter(side, "width-request", 300)
+        self._narrow.add_setter(side, "width-request", -1)
+        rows = [Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24) for _ in range(2)]
+        for row in rows:
+            side.append(row)
+            self._narrow.add_setter(row, "orientation",
+                                    GObject.Value(Gtk.Orientation, Gtk.Orientation.HORIZONTAL))
+            self._narrow.add_setter(row, "homogeneous", True)
+            self._narrow.add_setter(row, "spacing", 18)
+
+        def group(row, title, description, tip=""):
+            g = Adw.PreferencesGroup(title=title, description=description, tooltip_text=tip or None,
+                                     valign=Gtk.Align.START)
+            rows[row].append(g)
+            return g
+        g = group(0, "Credits", "Booklet and slim insert, one per line")
         self._textview(g, lambda: "\n".join(p().credits),
-                       lambda s: setattr(p(), "credits", [ln for ln in s.splitlines() if ln.strip()]))
-        g = Adw.PreferencesGroup(title="Liner Notes", description="Printed on the booklet's inside panel.")
-        page.add(g)
+                       lambda s: setattr(p(), "credits", [ln for ln in s.splitlines() if ln.strip()]), height=180)
+        g = group(0, "Liner Notes", "Booklet, inside panel")
         self._textview(g, lambda: p().notes, lambda s: setattr(p(), "notes", s), height=180)
-        g = Adw.PreferencesGroup(title="About the Artist",
-                                 description="Printed on the booklet's outside back. "
-                                             "Look Up Online fills it from Wikipedia.")
-        page.add(g)
+        g = group(0, "About the Artist", "Booklet, outside back", "Look Up Online fills it from Wikipedia")
         self._textview(g, lambda: p().bio, lambda s: setattr(p(), "bio", s), height=180)
-        g = Adw.PreferencesGroup(title="Samples Page",
-                                 description="Printed as a QR code on the booklet's outside back, so "
-                                             "the samples can be looked up. Pasting a WhoSampled album "
-                                             "page fills it in.")
-        page.add(g)
+        g = group(1, "Samples Page", "QR code on the booklet's back",
+                  "So the samples can be looked up. Pasting a WhoSampled album page fills it in")
         self._entry(g, "Address (blank: no QR code)", lambda: p().samples_url,
                     lambda v: setattr(p(), "samples_url", v.strip()))
-        g = Adw.PreferencesGroup(title="Bandcamp Page",
-                                 description="Printed as a QR code beside the samples one, so the "
-                                             "album can be bought or streamed. Look Up Online fills it "
-                                             "in when MusicBrainz knows the page.")
-        page.add(g)
+        g = group(1, "Bandcamp Page", "QR code on the booklet's back",
+                  "So the album can be bought or streamed. Look Up Online fills it in when MusicBrainz "
+                  "knows the page")
         self._entry(g, "Address (blank: no QR code)", lambda: p().bandcamp_url,
                     lambda v: setattr(p(), "bandcamp_url", v.strip()))
-        g = Adw.PreferencesGroup(title="Sources",
-                                 description="Where looked-up text came from, one per line. Printed "
-                                             "small on the booklet's back: Wikipedia text needs it.")
-        page.add(g)
+        g = group(1, "Sources", "Small print on the booklet's back",
+                  "Where looked-up text came from, one per line. Wikipedia text needs it")
         self._textview(g, lambda: "\n".join(p().sources),
                        lambda s: setattr(p(), "sources", [ln.strip() for ln in s.splitlines() if ln.strip()]),
-                       height=60)
+                       height=60, most=-1)
+        return side
 
     # ---------------------------------------------------------------- tracks
-    def _build_tracks_page(self):
-        page = self._page("tracks", "Tracks", "view-list-symbolic")
-        g = Adw.PreferencesGroup(title="Disc")
-        page.add(g)
-        btns = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
-        add = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Add Disc")
-        add.add_css_class("flat")
-        add.connect("clicked", lambda *_: self.add_disc())
-        self.rm_disc_btn = Gtk.Button(icon_name="list-remove-symbolic", tooltip_text="Remove This Disc")
-        self.rm_disc_btn.add_css_class("flat")
-        self.rm_disc_btn.connect("clicked", lambda *_: self.remove_disc())
-        btns.append(add)
-        btns.append(self.rm_disc_btn)
-        g.set_header_suffix(btns)
-        self.disc_row = Adw.ComboRow(title="Disc")
+    def _build_tracks(self):
+        self.tracks_group = g = Adw.PreferencesGroup(title="Tracks")
+        bar = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        self._disc_names = []
+        self.disc_row = Gtk.DropDown(tooltip_text="The disc whose tracks are shown")
         self.disc_row.connect("notify::selected", self._on_disc_selected)
-        g.add(self.disc_row)
-        self.disc_title_row = Adw.EntryRow(title="Disc Subtitle (optional)")
+        self.disc_title_row = Gtk.Entry(placeholder_text="Disc subtitle (optional)", width_chars=20)
         self.disc_title_row.connect("changed", lambda r: self._edit(
             lambda: setattr(self._disc(), "title", r.get_text())))
-        g.add(self.disc_title_row)
-
-        self.tracks_group = Adw.PreferencesGroup(title="Tracks")
-        page.add(self.tracks_group)
-        tb = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
-        renum = Gtk.Button(label="Renumber", tooltip_text="Number tracks 1, 2, 3… in list order")
-        renum.add_css_class("flat")
-        renum.connect("clicked", lambda *_: self.renumber())
-        addt = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Add Track")
-        addt.add_css_class("flat")
-        addt.connect("clicked", lambda *_: self.add_track())
-        tb.append(renum)
-        tb.append(addt)
-        self.tracks_group.set_header_suffix(tb)
-        self.track_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
-        self.track_list.add_css_class("boxed-list")
-        self.tracks_group.add(self.track_list)
+        self.rm_disc_btn = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Remove This Disc",
+                                      css_classes=["flat"])
+        self.rm_disc_btn.connect("clicked", lambda *_: self.remove_disc())
+        for w in (self.disc_row, self.disc_title_row, self.rm_disc_btn):
+            bar.append(w)
+        self.open_tracks_btn = Gtk.Button(label="Show All Samples")
+        self.open_tracks_btn.connect("clicked", lambda *_: self._open_all_tracks())
+        bar.append(self.open_tracks_btn)
+        for label, tip, cb in (("Add Disc", "Add another disc to the album", self.add_disc),
+                               ("Add Track", "Add a track to this disc", self.add_track)):
+            b = Gtk.Button(label=label, tooltip_text=tip)
+            b.connect("clicked", lambda *_, f=cb: f())
+            bar.append(b)
+        g.set_header_suffix(bar)
+        self.track_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
+        g.add(self.track_list)
+        return g
 
     def _disc(self) -> Disc:
         if not self.proj.discs:
@@ -845,110 +946,229 @@ class Window(Adw.ApplicationWindow):
         self._loading = True
         try:
             d = self._disc()
-            self.disc_row.set_model(Gtk.StringList.new([f"Disc {x.number}" for x in self.proj.discs]))
-            self.disc_row.set_selected(self.cur_disc)
+            names = [f"Disc {x.number}" for x in self.proj.discs]
+            # only when it changed: this also runs from the list's own selection signal, and
+            # GTK crashes if its model is replaced during that
+            if names != self._disc_names:
+                self._disc_names = names
+                self.disc_row.set_model(Gtk.StringList.new(names))
+            if self.disc_row.get_selected() != self.cur_disc:
+                self.disc_row.set_selected(self.cur_disc)
             self.disc_title_row.set_text(d.title)
-            self.rm_disc_btn.set_sensitive(len(self.proj.discs) > 1)
+            for w in (self.disc_row, self.rm_disc_btn):
+                w.set_visible(len(names) > 1)
         finally:
             self._loading = was
 
     def refresh_tracks(self):
         self.refresh_discs()
+        focus = self.get_focus()
+        if focus is not None and focus.is_ancestor(self.track_list):
+            self.set_focus(None)        # else it goes to the next thing down, and the page scrolls there
         self.track_list.remove_all()
         d = self._disc()
+        # the same widths in every row, so that they line up under the headings
+        self._track_cols = [Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL) for _ in range(3)]
+        self._track_arrows = []
+        if d.tracks:
+            heads = [Gtk.Label(label=t, xalign=0, margin_start=8, css_classes=["dim-label", "caption"])
+                     for t in ("No.", "Title", "Samples and Credits", "Artist, if different", "Length")]
+            self.track_list.append(Gtk.ListBoxRow(activatable=False, focusable=False,
+                                                  child=self._track_line(heads[0], Gtk.Box(), *heads[1:])))
         for i, t in enumerate(d.tracks):
             self.track_list.append(self._track_row(i, t))
         if not d.tracks:
-            empty = Adw.ActionRow(title="No tracks", subtitle="Use + to add one")
+            empty = Adw.ActionRow(title="No tracks", subtitle="Use Add Track to add one")
             empty.add_css_class("dim-label")
             self.track_list.append(empty)
         self._update_disc_summary()
+        self._sync_open_tracks()
 
     def _update_disc_summary(self):
         d = self._disc()
         total = d.total_seconds
-        desc = f"{len(d.tracks)} tracks · {fmt_time(total)}"
+        desc = f"{len(d.tracks)} track{'' if len(d.tracks) == 1 else 's'} · {fmt_time(total)}"
         if total > 80 * 60:
             desc += " · too long for an 80-minute CD-R"
         elif total > 74 * 60:
             desc += " · needs an 80-minute blank"
         self.tracks_group.set_description(desc)
+        act = self.lookup_action("renumber")
+        if act:         # in the tracks' menus only while they aren't 1, 2, 3...
+            act.set_enabled([t.number for t in d.tracks] != list(range(1, len(d.tracks) + 1)))
 
-    @staticmethod
-    def _track_title(t: Track):
-        return f"{t.number}. {t.title or 'Untitled'}"
+    def _open_all_tracks(self):
+        """Open every track's details, or close them all if they are open."""
+        on = not all(a.get_active() for a in self._track_arrows)
+        for a in self._track_arrows:
+            a.set_active(on)
 
-    @staticmethod
-    def _track_subtitle(t: Track):
-        return " · ".join(b for b in (t.artist, fmt_time(t.duration) if t.duration else "", t.credits) if b)
+    def _sync_open_tracks(self):
+        rows = self._track_arrows
+        every = bool(rows) and all(a.get_active() for a in rows)
+        self.open_tracks_btn.set_label("Hide Samples" if every else "Show All Samples")
+        self.open_tracks_btn.set_tooltip_text("Close every track's details" if every else
+                                              "Open every track, with its samples listed in full and its credits")
+        self.open_tracks_btn.set_sensitive(bool(rows))
+
+    def _track_line(self, num, tools, title, samples, artist, length):
+        """One line of the track list, its parts in columns. The buttons are beside the number
+        and title, so that they stay together in a wide window."""
+        line = Gtk.Box(spacing=6, margin_start=8, margin_end=8, margin_top=3, margin_bottom=3,
+                       css_classes=["track-line"])
+        cols = Gtk.Grid(column_homogeneous=True, column_spacing=6, hexpand=True)
+        left = Gtk.Box(spacing=6)
+        title.set_hexpand(True)
+        for w in (num, tools, title):
+            left.append(w)
+        cols.attach(left, 0, 0, 10, 1)
+        cols.attach(samples, 10, 0, 8, 1)
+        cols.attach(artist, 18, 0, 4, 1)
+        line.append(cols)
+        line.append(length)
+        for group, w in zip(self._track_cols, (num, tools, length)):
+            group.add_widget(w)
+        return line
 
     def _track_row(self, i: int, t: Track):
-        row = Adw.ExpanderRow(use_markup=False)  # set before any text: titles are plain text
-        row.set_title(self._track_title(t))
-        row.set_subtitle(self._track_subtitle(t))
-        row.set_expanded(i in self.expanded)
-        row.connect("notify::expanded", lambda r, _p: (self.expanded.add(i) if r.get_expanded()
-                                                        else self.expanded.discard(i)))
-
-        def relabel():
-            row.set_title(self._track_title(t))
-            row.set_subtitle(self._track_subtitle(t))
-            self._update_disc_summary()
-
-        def set_and_relabel(attr, value):
+        def put(attr, value):
             setattr(t, attr, value)
-            relabel()
+            show_samples()
+            self._update_disc_summary()
             self.changed()
 
-        num = Adw.SpinRow.new_with_range(1, 99, 1)
-        num.set_title("Number")
-        num.set_value(max(1, t.number))
-        num.connect("notify::value", lambda r, _p: set_and_relabel("number", int(r.get_value())))
-        row.add_row(num)
-        for attr, label in (("title", "Title"), ("artist", "Artist (only if different from album artist)"),
-                            ("credits", "Credits, e.g. “Written by …”")):
-            e = Adw.EntryRow(title=label, text=getattr(t, attr))
-            e.connect("changed", lambda r, a=attr: set_and_relabel(a, r.get_text()))
-            row.add_row(e)
-        sm = Adw.EntryRow(title="Samples, separated by ; e.g. “Song” by Artist (1972)",
-                          text="; ".join(t.samples))
-        def samples_changed(r):
-            new = [x.strip() for x in r.get_text().split(";") if x.strip()]
-            t.sample_urls = {k: v for k, v in t.sample_urls.items() if k in new}  # links of removed samples
-            set_and_relabel("samples", new)
-        sm.connect("changed", samples_changed)
-        row.add_row(sm)
-        tm = Adw.EntryRow(title="Length (m:ss)", text=fmt_time(t.duration) if t.duration else "")
+        def entry(text, changed, **kw):
+            e = Gtk.Entry(text=text, **kw)
+            e.connect("changed", changed)
+            return e
 
-        def time_changed(r):
-            v = parse_time(r.get_text())
-            if v is None and r.get_text().strip():
-                r.add_css_class("error")
-                return
-            r.remove_css_class("error")
-            set_and_relabel("duration", v or 0.0)
-        tm.connect("changed", time_changed)
-        row.add_row(tm)
+        def number_changed(e):
+            text = e.get_text().strip()
+            ok = text.isdecimal() and 1 <= int(text) <= 99
+            (e.remove_css_class if ok else e.add_css_class)("error")
+            if ok:
+                put("number", int(text))
 
-        tools = Gtk.Box(spacing=4, valign=Gtk.Align.CENTER)
+        def time_changed(e):
+            v = parse_time(e.get_text())
+            ok = v is not None or not e.get_text().strip()
+            (e.remove_css_class if ok else e.add_css_class)("error")
+            if ok:
+                put("duration", v or 0.0)
+
+        links = dict(t.sample_urls)
+
+        def samples_changed(b):
+            text = b.get_text(b.get_start_iter(), b.get_end_iter(), False)
+            new = [x.strip() for x in text.splitlines() if x.strip()]
+            links.update(t.sample_urls)      # a sample put back as it was gets its link back
+            t.sample_urls = {k: v for k, v in links.items() if k in new}
+            put("samples", new)
+
+        # the samples and credits on the track's own line, as much as fits; a click opens them
+        count = Gtk.Label(css_classes=["count"], valign=Gtk.Align.CENTER)
+        text = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, hexpand=True, max_width_chars=1)
+        cell = Gtk.Box(spacing=8)
+        cell.append(count)
+        cell.append(text)
+        samples = Gtk.Button(child=cell, css_classes=["flat", "track-samples"])
+
+        def show_samples():
+            n = len(t.samples)
+            count.set_label(str(n))
+            count.set_visible(n > 1)
+            parts = t.samples + ([t.credits] if t.credits else [])
+            text.set_label(" · ".join(parts) or "None")
+            (text.remove_css_class if parts else text.add_css_class)("dim-label")
+            samples.set_tooltip_text("\n".join(parts) or "Add samples or credits")
+
+        # the details, under the line: made when they are first opened
+        def details():
+            view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False, top_margin=8,
+                                bottom_margin=8, left_margin=10, right_margin=10, pixels_below_lines=3)
+            view.get_buffer().set_text("\n".join(t.samples))
+            view.get_buffer().connect("changed", samples_changed)
+            line_h = view.create_pango_layout("“X”").get_pixel_size()[1] + 3
+
+            def fit(b):     # a new text view can first be drawn one line high
+                view.set_size_request(-1, 16 + line_h * b.get_line_count())
+            view.get_buffer().connect("changed", fit)
+            fit(view.get_buffer())
+            more = Gtk.Grid(column_homogeneous=True, column_spacing=12, margin_start=14, margin_end=14,
+                            margin_top=4, margin_bottom=12)
+            for col, span, title, w in (
+                    (0, 5, "Samples, one per line, e.g. “Song” by Artist (1972)",
+                     Gtk.Frame(child=view, hexpand=True)),
+                    (5, 4, "Credits", entry(t.credits, lambda e: put("credits", e.get_text()), hexpand=True,
+                                            valign=Gtk.Align.START, placeholder_text="e.g. Written by …"))):
+                more.attach(Gtk.Label(label=title, xalign=0, margin_bottom=4, ellipsize=Pango.EllipsizeMode.END,
+                                      css_classes=["dim-label", "caption"]), col, 0, span, 1)
+                more.attach(w, col, 1, span, 1)
+            return more
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["track-row"])
+        arrow = Gtk.ToggleButton(tooltip_text="Samples and Credits", css_classes=["flat"])
+        opened = []
+
+        def toggled(b):
+            on = b.get_active()
+            (self.expanded.add if on else self.expanded.discard)(i)
+            b.set_icon_name("pan-down-symbolic" if on else "pan-end-symbolic")
+            if on and not opened:
+                opened.append(details())
+                box.append(opened[0])
+            for w in opened:
+                w.set_visible(on)
+            self._sync_open_tracks()
+        samples.connect("clicked", lambda *_: arrow.set_active(not arrow.get_active()))
+
+        acts = Gio.SimpleActionGroup()
+        find = Gio.SimpleAction.new("find", None)
+        find.connect("activate", lambda *_: self.find_samples(t))
+        find.set_enabled(bool(t.title))
+        delete = Gio.SimpleAction.new("delete", None)
+        delete.connect("activate", lambda *_: self.delete_track(i))
+        acts.add_action(find)
+        acts.add_action(delete)
+        box.insert_action_group("track", acts)
+        menu = Gio.Menu()
+        menu.append("Find Samples on WhoSampled", "track.find")
+        menu.append("Delete Track", "track.delete")
+        renumber = Gio.MenuItem.new("Number All Tracks 1, 2, 3…", "win.renumber")
+        renumber.set_attribute_value("hidden-when", GLib.Variant("s", "action-disabled"))
+        menu.append_item(renumber)
+        tools = Gtk.Box(valign=Gtk.Align.CENTER)
         n = len(self._disc().tracks)
-        for icon, tip, cb, ok in (("system-search-symbolic", "Find Samples on WhoSampled",
-                                   lambda *_: self.find_samples(t), bool(t.title)),
-                                  ("go-up-symbolic", "Move Up", lambda *_: self.move_track(i, -1), i > 0),
-                                  ("go-down-symbolic", "Move Down", lambda *_: self.move_track(i, 1), i < n - 1),
-                                  ("user-trash-symbolic", "Delete Track", lambda *_: self.delete_track(i), True)):
-            b = Gtk.Button(icon_name=icon, tooltip_text=tip, sensitive=ok)
-            b.add_css_class("flat")
-            b.connect("clicked", cb)
+        tools.append(arrow)
+        for icon, tip, delta, ok in (("go-up-symbolic", "Move Up", -1, i > 0),
+                                     ("go-down-symbolic", "Move Down", 1, i < n - 1)):
+            b = Gtk.Button(icon_name=icon, tooltip_text=tip, sensitive=ok, css_classes=["flat"])
+            b.connect("clicked", lambda *_, d=delta: self.move_track(i, d))
             tools.append(b)
-        row.add_suffix(tools)
-        if t.source:
-            row.set_tooltip_text(t.source)
-        return row
+        tools.append(Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=menu, css_classes=["flat"],
+                                    tooltip_text="Find Samples, Delete"))
+
+        box.append(self._track_line(
+            entry(str(t.number), number_changed, width_chars=3, max_width_chars=3, max_length=2,
+                  tooltip_text="Track number"),
+            tools,
+            entry(t.title, lambda e: (put("title", e.get_text()), find.set_enabled(bool(t.title))),
+                  placeholder_text="Untitled", tooltip_text=t.source or None, width_chars=8),
+            samples,
+            entry(t.artist, lambda e: put("artist", e.get_text()), width_chars=6,
+                  tooltip_text="Artist, if not the album's"),
+            entry(fmt_time(t.duration) if t.duration else "", time_changed, width_chars=6, max_width_chars=6,
+                  placeholder_text="m:ss", tooltip_text="Length (m:ss)")))
+        show_samples()
+        self._track_arrows.append(arrow)
+        arrow.connect("toggled", toggled)
+        arrow.set_icon_name("pan-end-symbolic")
+        arrow.set_active(i in self.expanded)
+        return Gtk.ListBoxRow(activatable=False, focusable=False, child=box)
 
     def add_track(self):
         d = self._disc()
-        d.tracks.append(Track(number=len(d.tracks) + 1, title="New Track"))
+        d.tracks.append(Track(number=min(99, max((t.number for t in d.tracks), default=0) + 1), title="New Track"))
         self.expanded = {len(d.tracks) - 1}
         self.refresh_tracks()
         self.changed()
@@ -956,7 +1176,11 @@ class Window(Adw.ApplicationWindow):
     def delete_track(self, i):
         d = self._disc()
         if 0 <= i < len(d.tracks):
-            del d.tracks[i]
+            gone = d.tracks.pop(i).number
+            if all(t.number != gone for t in d.tracks):     # close the gap it leaves
+                for t in d.tracks:
+                    if t.number > gone:
+                        t.number -= 1
             self.expanded = {x if x < i else x - 1 for x in self.expanded if x != i}
             self.refresh_tracks()
             self.changed()
@@ -1011,36 +1235,41 @@ class Window(Adw.ApplicationWindow):
         dlg.present(self)
 
     # ---------------------------------------------------------------- artwork
-    def _build_art_page(self):
-        page = self._page("art", "Artwork", "image-x-generic-symbolic")
-        g = Adw.PreferencesGroup(title="Artwork",
-                                 description="Choose an image or drag one onto a row. "
-                                             "Images are cropped to fill each panel.")
-        page.add(g)
+    def _build_art(self):
+        """(heading, the images' tiles)"""
+        tiles = Gtk.Box(spacing=8, homogeneous=True)
         self.art_rows = {}
         for key, title, sub in IMAGE_SLOTS:
-            row = Adw.ActionRow(use_markup=False)
-            row.set_title(title)
-            row.set_subtitle(sub)
-            pic = Gtk.Image(pixel_size=56, icon_name="image-x-generic-symbolic",
-                            valign=Gtk.Align.CENTER, margin_top=6, margin_bottom=6)
-            pic.add_css_class("dim-label")
-            row.add_prefix(pic)
-            choose = Gtk.Button(icon_name="document-open-symbolic", tooltip_text="Choose Image…",
-                                valign=Gtk.Align.CENTER)
-            choose.add_css_class("flat")
-            choose.connect("clicked", lambda *_, k=key: self.pick_image(k))
-            clear = Gtk.Button(icon_name="edit-clear-symbolic", tooltip_text="Remove Image",
-                               valign=Gtk.Align.CENTER)
-            clear.add_css_class("flat")
+            pic = Gtk.Image(pixel_size=128, icon_name="image-x-generic-symbolic", css_classes=["dim-label"])
+            for bp in (self._medium, self._narrow):
+                bp.add_setter(pic, "pixel-size", 92)
+            name = Gtk.Label(label=title, ellipsize=Pango.EllipsizeMode.END, max_width_chars=1, hexpand=True,
+                             css_classes=["caption-heading"])
+            file = Gtk.Label(ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=1, hexpand=True,
+                             css_classes=["caption", "dim-label"])
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, valign=Gtk.Align.CENTER)
+            for w in (pic, name, file):
+                box.append(w)
+            tile = Gtk.Button(child=box, css_classes=["card", "art-tile"])
+            tile.connect("clicked", lambda *_, k=key: self.pick_image(k))
+            clear = Gtk.Button(icon_name="window-close-symbolic", tooltip_text="Remove Image",
+                               halign=Gtk.Align.END, valign=Gtk.Align.START, margin_top=4, margin_end=4,
+                               css_classes=["osd", "circular", "art-clear"])
             clear.connect("clicked", lambda *_, k=key: self.set_image(k, ""))
-            row.add_suffix(choose)
-            row.add_suffix(clear)
+            adjust = Gtk.Button(icon_name="document-edit-symbolic", tooltip_text="Move and Zoom",
+                                halign=Gtk.Align.START, valign=Gtk.Align.START, margin_top=4, margin_start=4,
+                                css_classes=["osd", "circular", "art-clear"])
+            adjust.connect("clicked", lambda *_, k=key, t=title: self.adjust_image(k, t))
+            over = Gtk.Overlay(child=tile)
+            over.add_overlay(adjust)
+            over.add_overlay(clear)
             drop = Gtk.DropTarget.new(Gio.File, Gdk.DragAction.COPY)
             drop.connect("drop", self._on_art_drop, key)
-            row.add_controller(drop)
-            g.add(row)
-            self.art_rows[key] = (row, pic, clear, sub)
+            over.add_controller(drop)
+            tiles.append(over)
+            self.art_rows[key] = (tile, pic, (adjust, clear), file, f"{title}: {sub}")
+        return self._heading("Artwork", "Click to choose an image, or drop one here. "
+                             "The pencil moves and zooms it."), tiles
 
     def _on_art_drop(self, _t, f, _x, _y, key):
         path = _path_of(f)
@@ -1050,27 +1279,53 @@ class Window(Adw.ApplicationWindow):
         return True
 
     def update_art_rows(self):
-        for key, (row, pic, clear, sub) in self.art_rows.items():
+        for key, (tile, pic, buttons, file, tip) in self.art_rows.items():
             path = getattr(self.proj.images, key)
-            tex = _thumbnail(path) if path else None
+            tex = _thumbnail(path, 256, self.proj.images.crops.get(key) or ()) if path else None
             if tex:
                 pic.set_from_paintable(tex)
                 pic.remove_css_class("dim-label")
             else:
                 pic.set_from_icon_name("image-missing-symbolic" if path else "image-x-generic-symbolic")
                 pic.add_css_class("dim-label")
-            row.set_subtitle(Path(path).name if path else sub)
-            row.set_tooltip_text(path or None)
-            clear.set_sensitive(bool(path))
+            pic.set_opacity(1 if tex else 0.3)
+            file.set_label(Path(path).name if path else "None")
+            tile.set_tooltip_text(f"{tip}\n{path}" if path else tip)
+            for b in buttons:
+                b.set_visible(bool(path))
+            buttons[0].set_sensitive(tex is not None)
+
+    def adjust_image(self, key, title):
+        """Move and zoom an image in the shapes it is cropped to."""
+        crops = self.proj.images.crops
+
+        def apply(crop):
+            if crop:
+                crops[key] = crop
+            else:
+                crops.pop(key, None)
+            self.update_art_rows()
+            self.changed()
+        self._crop_dialog(title, getattr(self.proj.images, key), crops.get(key), art_frames(self.proj, key), apply)
+
+    def _crop_dialog(self, title, path, crop, frames, apply):
+        self.crop_dialog = CropDialog(title, path, crop, frames, apply)
+        self.crop_dialog.present(self)
 
     def set_image(self, key, path):
+        if path != getattr(self.proj.images, key):
+            self.proj.images.crops.pop(key, None)       # the position was for the other image
         setattr(self.proj.images, key, path)
         self.update_art_rows()
         self.changed()
 
     def pick_image(self, key):
+        self._choose_image(getattr(self.proj.images, key), lambda path: self.set_image(key, path))
+
+    def _choose_image(self, current, then):
+        """Ask for an image file, starting beside the one in use; then(path)."""
         dlg = Gtk.FileDialog(title="Choose Image", filters=IMAGE_FILTERS())
-        start = getattr(self.proj.images, key) or self.proj.source_folder
+        start = current or self.proj.source_folder
         if start:
             folder = Path(start) if Path(start).is_dir() else Path(start).parent
             if folder.is_dir():
@@ -1082,7 +1337,7 @@ class Window(Adw.ApplicationWindow):
             except GLib.Error:
                 return
             if path:
-                self.set_image(key, path)
+                then(path)
             else:
                 self.toast("That location can't be read as a local file.")
         dlg.open(self, None, done)
@@ -1214,6 +1469,10 @@ class Window(Adw.ApplicationWindow):
             after=self._case_changed)
         self.front_row = self._combo(g, "Front", FRONT_MODES, lambda: out().standard_front,
                     lambda v: setattr(out(), "standard_front", v), after=self._front_mode_changed)
+        self.booklet_pages_row = self._combo(
+            g, "Booklet Pages", [(n, str(n)) for n in BOOKLET_SIZES], lambda: self.proj.booklet_pages,
+            lambda v: setattr(self.proj, "booklet_pages", v), after=self.refresh_preview_keys,
+            subtitle="Each folded sheet makes four. Added pages take pictures and text, such as lyrics")
         self.single_back_row = self._switch(
             g, "Track List on Card Back", lambda: out().single_back,
             lambda v: setattr(out(), "single_back", v),
@@ -1279,11 +1538,13 @@ class Window(Adw.ApplicationWindow):
             self._loaders.append(lambda b=btn, k=key: b.set_rgba(_rgba(getattr(st(), k))))
 
         self._build_design_group(page)
+        self._build_booklet_pages(page)
 
         # where each setting is shown: its piece, or Global if it's used on all of them
         cover = {"card_front", "booklet_outside", "slim"}
         discs = {"disc_labels", "disc_print"}
         everywhere = {"global"}
+        added = {f"booklet_{n}" for n in range(4, BOOKLET_SIZES[-1], 2)}
         self._piece_settings = [
             (cover_group, cover),
             (disc_group, discs),
@@ -1292,13 +1553,114 @@ class Window(Adw.ApplicationWindow):
             (tray_credits_row, {"standard_tray"}), (album_credits_row, {"standard_tray"}),
             (credits_row, {"booklet_inside"}),
             (case_group, everywhere | {"card_front", "card_back", "booklet_outside", "booklet_inside",
-                                       "standard_tray", "tray_back"}),
+                                       "standard_tray", "tray_back"} | added),
             (self.case_row, everywhere),
             (self.front_row, everywhere | {"card_front", "card_back", "booklet_outside", "booklet_inside"}),
+            (self.booklet_pages_row, everywhere | added | {"booklet_outside", "booklet_inside"}),
             (self.single_back_row, {"card_front", "card_back"}),
             (self.tray_back_row, everywhere | {"standard_tray", "tray_back"}),
-        ] + [(w, everywhere) for w in (text_group, colour_group, everywhere_group, self.design_group)]
+        ] + [(g, added) for g in self._page_groups] + [(w, everywhere) for w in (text_group, colour_group, everywhere_group, self.design_group)]
         self._sync_piece_settings()
+
+    def _build_booklet_pages(self, page):
+        """The settings of the two added booklet pages in the preview: picture, heading and text."""
+        self._page_groups, self._page_widgets = [], []
+        for side in (0, 1):
+            g = Adw.PreferencesGroup()
+            page.add(g)
+            pic_row = Adw.ActionRow(title="Picture", use_markup=False)
+            pic = Gtk.Image(pixel_size=48, margin_top=6, margin_bottom=6)
+            pic_row.add_prefix(pic)
+            choose = Gtk.Button(icon_name="document-open-symbolic", tooltip_text="Choose Image…",
+                                valign=Gtk.Align.CENTER, css_classes=["flat"])
+            choose.connect("clicked", lambda *_, i=side: self._choose_image(
+                self._spread_page(i).image, lambda path, pg=self._spread_page(i): self._set_page_image(pg, path)))
+            clear = Gtk.Button(icon_name="edit-clear-symbolic", tooltip_text="Remove Image",
+                               valign=Gtk.Align.CENTER, css_classes=["flat"])
+            clear.connect("clicked", lambda *_, i=side: self._set_page_image(self._spread_page(i), ""))
+            adjust = Gtk.Button(icon_name="document-edit-symbolic", tooltip_text="Move and Zoom",
+                                valign=Gtk.Align.CENTER, css_classes=["flat"])
+            adjust.connect("clicked", lambda *_, i=side: self._adjust_page_image(i))
+            pic_row.add_suffix(adjust)
+            pic_row.add_suffix(choose)
+            pic_row.add_suffix(clear)
+            drop = Gtk.DropTarget.new(Gio.File, Gdk.DragAction.COPY)
+
+            def dropped(_t, f, _x, _y, i=side):
+                path = _path_of(f)
+                if not path or Path(path).is_dir():
+                    return False
+                self._set_page_image(self._spread_page(i), path)
+                return True
+            drop.connect("drop", dropped)
+            pic_row.add_controller(drop)
+            g.add(pic_row)
+            heading = Adw.EntryRow(title="Heading")
+            heading.connect("changed", lambda e, i=side: self._edit(
+                lambda: setattr(self._spread_page(i), "heading", e.get_text())))
+            g.add(heading)
+            tv = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=10, bottom_margin=10, left_margin=12,
+                              right_margin=12, accepts_tab=False, tooltip_text="Lyrics, notes ...")
+            buf = tv.get_buffer()
+            buf.connect("changed", lambda b, i=side: self._edit(lambda: (
+                setattr(self._spread_page(i), "text", b.get_text(b.get_start_iter(), b.get_end_iter(), False)),
+                self._sync_page_fit(i))))
+            sw = Gtk.ScrolledWindow(child=tv, min_content_height=170, hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                    margin_top=12, overflow=Gtk.Overflow.HIDDEN, css_classes=["card"])
+            g.add(sw)
+            self._page_groups.append(g)
+            self._page_widgets.append((pic_row, pic, (adjust, clear), heading, buf))
+
+    def _spread_page(self, side: int):
+        """The added booklet page on the left (0) or right (1) of the spread in the preview."""
+        n = self._piece_key.removeprefix("booklet_")
+        return self.proj.booklet_page((int(n) if n.isdigit() else 4) + side)
+
+    def _adjust_page_image(self, side):
+        pg, n = self._spread_page(side), int(self._piece_key[8:]) + side
+
+        def apply(crop):
+            pg.crop = crop or []
+            self._load_booklet_pages()
+            self.changed()
+        self._crop_dialog(f"Page {n} Picture", pg.image, pg.crop, [page_frame(self.proj, n)], apply)
+
+    def _set_page_image(self, pg, path):
+        if path != pg.image:
+            pg.crop = []
+        pg.image = path
+        self._load_booklet_pages()
+        self.changed()
+
+    def _sync_page_fit(self, side):
+        fits = page_text_fits(self.proj, self._spread_page(side))
+        self._page_groups[side].set_description(
+            "" if fits else "The text is too long for the page, so its end is cut off. Move some to another page.")
+
+    def _load_booklet_pages(self):
+        if not self._piece_key.removeprefix("booklet_").isdigit():
+            return
+        was, self._loading = self._loading, True
+        try:
+            for side, (row, pic, buttons, heading, buf) in enumerate(self._page_widgets):
+                pg = self._spread_page(side)
+                self._page_groups[side].set_title(
+                    f"Page {int(self._piece_key[8:]) + side} ({('Left', 'Right')[side]})")
+                tex = _thumbnail(pg.image, crop=pg.crop) if pg.image else None
+                if tex:
+                    pic.set_from_paintable(tex)
+                else:
+                    pic.set_from_icon_name("image-missing-symbolic" if pg.image else "image-x-generic-symbolic")
+                row.set_subtitle(Path(pg.image).name if pg.image else "Fills the page; darkened behind text")
+                buttons[0].set_sensitive(tex is not None)
+                buttons[1].set_sensitive(bool(pg.image))
+                if heading.get_text() != pg.heading:
+                    heading.set_text(pg.heading)
+                if buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False) != pg.text:
+                    buf.set_text(pg.text)
+                self._sync_page_fit(side)
+        finally:
+            self._loading = was
 
     def _bar_mm_attr(self) -> str:
         """The disc bar's width setting: the straight bar and the curved one keep their own."""
@@ -1521,10 +1883,12 @@ class Window(Adw.ApplicationWindow):
                     self.refresh_preview_keys()
         self.pages.connect("notify::visible-child-name", page_changed)
         out = lambda: self.proj.output
-        self._printer_rows = {}
+        self._printer_rows, self._job_groups, self._paper_rows, self._duplex_rows = {}, {}, {}, {}
 
-        # ---- inserts: photo paper or card stock
-        g = self._job_group(page, "inserts", "Inserts", "Photo paper or card stock")
+        # ---- inserts: what both paper jobs below have in common
+        g = Adw.PreferencesGroup(title="Inserts", description="For all the paper pieces. Each has its own "
+                                                              "printer and paper below.")
+        page.add(g)
         pieces = Adw.ExpanderRow(title="Pieces")
         g.add(pieces)
         self._pieces_row = pieces
@@ -1538,7 +1902,7 @@ class Window(Adw.ApplicationWindow):
             if v and out().case_type and (k == "slim") != (out().case_type == "slim"):
                 out().case_type = "slim" if k == "slim" else "clear"   # the piece needs the other case
                 self._sync_case()
-                GLib.idle_add(self._refresh_keys_once)
+            GLib.idle_add(self._refresh_keys_once)
             for other, row in piece_rows.items():
                 if other != k and row.get_active() != (other in keep):
                     row.set_active(other in keep)
@@ -1548,15 +1912,13 @@ class Window(Adw.ApplicationWindow):
                                            lambda v, k=key: setter(v, k),
                                            "Instead of the standard case pieces" if key == "slim" else "")
         self._loaders.append(self._update_pieces_summary)
-        self._combo(g, "Paper", PAPERS, lambda: out().paper, lambda v: setattr(out(), "paper", v))
+        self.share_row = self._switch(
+            g, "Front Card and Tray Card on One Sheet", lambda: out().share_sheets,
+            lambda v: (setattr(out(), "share_sheets", v), GLib.idle_add(self._refresh_keys_once)),
+            "Where both fit, and both get the same paper. Off: each has its own")
         self.marks_row = self._combo(
             g, "Marks", MARKS, lambda: "reg" if out().cut_marks else ("crop" if out().crop_marks else "none"),
             self._set_marks, subtitle="Registration marks are needed to cut the sheets out on the Cameo")
-        self.auto_duplex_row = Adw.SwitchRow(title="Print Both Sides Automatically",
-                                             subtitle="Booklets, card backs and tray card insides; this printer turns the sheet over")
-        self.auto_duplex_row.set_active(AppSettings.load().auto_duplex)
-        self.auto_duplex_row.connect("notify::active", self._on_auto_duplex)
-        g.add(self.auto_duplex_row)
         manual = Adw.ExpanderRow(title="Two-Sided by Hand",
                                  subtitle="Print side 1, put the sheet back in, print side 2")
         g.add(manual)
@@ -1576,6 +1938,13 @@ class Window(Adw.ApplicationWindow):
         g.add(more)
         self._spin(_Rows(more), "Bleed", 0, 6, 0.5, 1, lambda: out().bleed_mm,
                    lambda v: setattr(out(), "bleed_mm", v), "Millimetres")
+
+        # ---- the front and the tray card: a printer and paper each
+        g = self._job_group(page, "front", "Booklet", "")
+        self._paper_settings(g, "front", lambda: out().paper, lambda v: setattr(out(), "paper", v))
+        g = self._job_group(page, "tray", "Tray Card", "")
+        self._paper_settings(g, "tray", lambda: out().tray_paper or out().paper,
+                             lambda v: setattr(out(), "tray_paper", v))
 
         # ---- disc labels: Avery 8692 sheets
         g = self._job_group(page, "labels", "Disc Labels", "Avery 8692 label sheets")
@@ -1597,7 +1966,7 @@ class Window(Adw.ApplicationWindow):
                                     action_name="win.calibration"))
 
         # ---- printable discs: the disc tray
-        g = self._job_group(page, "discs", "Printable Discs",
+        g = self._job_group(page, "discs", "Disc",
                             "Inkjet-printable discs in the disc tray. Send the job, then load the tray when "
                             "the printer asks")
         types = [(t[0], t[1]) for t in DISC_TYPES] + [("custom", "Custom")]
@@ -1646,6 +2015,62 @@ class Window(Adw.ApplicationWindow):
         self._refresh_printer_rows()
         self.load_printers()
 
+    def _paper_settings(self, g, job, getter, setter):
+        """The paper a job prints on: its type and tray as the printer names them, and its size."""
+        for kind, title, subtitle in (("MediaType", "Paper Type", "Sets how the printer lays down ink"),
+                                      ("InputSlot", "Paper Source", "")):
+            row = Adw.ComboRow(title=title, subtitle=subtitle, visible=False)
+            row.connect("notify::selected", lambda r, _p, k=kind: self._on_paper_chosen(job, k, r))
+            g.add(row)
+            self._paper_rows[job, kind] = row
+        self._combo(g, "Paper Size", PAPERS, getter,
+                    lambda v: (setter(v), GLib.idle_add(self._refresh_keys_once)))
+        row = Adw.SwitchRow(title="Print Both Sides Automatically",
+                            subtitle="This printer turns the sheet over. Some can't with thick or photo paper")
+        row.set_active(getattr(AppSettings.load(), self.DUPLEX_PREFS[job]))
+        row.connect("notify::active", lambda r, _p: self._on_auto_duplex(job, r))
+        g.add(row)
+        self._duplex_rows[job] = row
+
+    DUPLEX_PREFS = {"front": "auto_duplex", "tray": "auto_duplex_tray"}
+
+    def paper_choices(self, job, kind) -> list[tuple[str, str]]:
+        """What the job's printer offers as its paper type or source ([]: nothing to choose)."""
+        found = getattr(self, "_papers", {}).get(getattr(AppSettings.load(), f"printer_{job}"), {}).get(kind, [])
+        return [("", "Printer's Default")] + found if len(found) > 1 else []
+
+    def set_paper(self, job, kind, value):
+        prefs = AppSettings.load()
+        mine = {**prefs.printer_paper.get(job, {}), kind: value}
+        try:
+            AppSettings.update(printer_paper={**prefs.printer_paper, job: {k: v for k, v in mine.items() if v}})
+        except OSError as e:
+            self.toast(f"Couldn't save that: {e}")
+
+    def paper_options(self, job) -> dict:
+        """The job's paper as print options, leaving out what its printer doesn't have."""
+        mine = AppSettings.load().printer_paper.get(job, {})
+        return {k: mine[k] for k in ("MediaType", "InputSlot")
+                if mine.get(k) and mine[k] in dict(self.paper_choices(job, k))}
+
+    def _on_paper_chosen(self, job, kind, row):
+        choices, i = self.paper_choices(job, kind), row.get_selected()
+        if not getattr(self, "_printers_loading", False) and i < len(choices):
+            self.set_paper(job, kind, choices[i][0])
+
+    def _refresh_paper_rows(self):
+        was, self._printers_loading = getattr(self, "_printers_loading", False), True
+        try:
+            for (job, kind), row in self._paper_rows.items():
+                choices = self.paper_choices(job, kind)
+                row.set_visible(bool(choices))
+                row.set_model(Gtk.StringList.new([name for _, name in choices]))
+                keys, cur = [k for k, _ in choices], self.paper_options(job).get(kind, "")
+                if cur in keys:
+                    row.set_selected(keys.index(cur))
+        finally:
+            self._printers_loading = was
+
     def _job_group(self, page, job, title, description):
         """A print job's group: its printer and a Print button."""
         g = Adw.PreferencesGroup(title=title, description=description)
@@ -1658,7 +2083,7 @@ class Window(Adw.ApplicationWindow):
         row = Adw.ComboRow(title="Printer")
         row.connect("notify::selected", lambda r, _p, j=job: self._on_printer_chosen(j, r))
         g.add(row)
-        self._printer_rows[job] = row
+        self._printer_rows[job], self._job_groups[job] = row, g
         return g
 
     def _update_pieces_summary(self):
@@ -1686,10 +2111,10 @@ class Window(Adw.ApplicationWindow):
                 res, err = ipp.printers(), None
             except Exception as e:
                 res, err = [], e
-            GLib.idle_add(done, res, err)
+            GLib.idle_add(done, res, err, {p.name: ipp.paper_choices(p.name) for p in res})
 
-        def done(res, err):
-            self._printers, self._printers_err = res, err
+        def done(res, err, papers):
+            self._printers, self._printers_err, self._papers = res, err, papers
             self._refresh_printer_rows()
             return False
         threading.Thread(target=work, daemon=True).start()
@@ -1715,6 +2140,7 @@ class Window(Adw.ApplicationWindow):
                 self._printer_subtitle(job, row, cur)
         finally:
             self._printers_loading = False
+        self._refresh_paper_rows()
         self._update_duplex_rows()
 
     def _printer_subtitle(self, job, row, name):
@@ -1728,7 +2154,7 @@ class Window(Adw.ApplicationWindow):
         else:
             pr = self._printer(name)
             bits = ([pr.model] if pr and pr.model else []) + (
-                ["prints both sides"] if pr and pr.duplex and job == "inserts" else []) + (
+                ["prints both sides"] if pr and pr.duplex and job in self.DUPLEX_PREFS else []) + (
                 ["stopped"] if pr and pr.state == 5 else []) + ([] if pr else ["not connected"])
             row.set_subtitle(", ".join(bits))
 
@@ -1745,25 +2171,34 @@ class Window(Adw.ApplicationWindow):
         except OSError as e:
             self.toast(f"Couldn't save that: {e}")
         self._printer_subtitle(job, row, name)
+        self._refresh_paper_rows()
         self._update_duplex_rows()
 
-    def _auto_duplex(self) -> bool:
-        """Inserts print both sides by themselves: a two-sided printer is chosen and allowed to."""
-        pr = self._printer(AppSettings.load().printer_inserts)
-        return bool(pr and pr.duplex and self.auto_duplex_row.get_active())
+    def _auto_duplex(self, job) -> bool:
+        """The job prints both sides by itself: a two-sided printer is chosen and allowed to."""
+        if job == "inserts":        # the sheets to cut: shown as the front's printer prints them
+            job = "front"
+        if job not in self.DUPLEX_PREFS:
+            return False
+        prefs = AppSettings.load()
+        pr = self._printer(getattr(prefs, f"printer_{job}"))
+        return bool(pr and pr.duplex and getattr(prefs, self.DUPLEX_PREFS[job]))
 
     def _update_duplex_rows(self):
-        if getattr(self, "auto_duplex_row", None) is None:
-            return
-        pr = self._printer(AppSettings.load().printer_inserts)
-        self.auto_duplex_row.set_visible(bool(pr and pr.duplex))
-        self.manual_duplex_row.set_visible(not self._auto_duplex())
+        prefs, o = AppSettings.load(), self.proj.output
+        on = set(job_pieces(self.proj, "inserts"))
+        two = {"front": "standard_front" in on and (o.standard_front != "single" or o.single_back),
+               "tray": "standard_tray" in on and o.tray_back}     # the jobs with something on the back
+        if shares_sheets(o):
+            two["front"] = two["front"] or two["tray"]
+        for job, row in self._duplex_rows.items():
+            pr = self._printer(getattr(prefs, f"printer_{job}"))
+            row.set_visible(bool(pr and pr.duplex and two[job]))
+        self.manual_duplex_row.set_visible(any(two[j] and not self._auto_duplex(j) for j in two))
 
-    def _on_auto_duplex(self, row, _p):
-        prefs = AppSettings.load()
-        prefs.auto_duplex = row.get_active()
+    def _on_auto_duplex(self, job, row):
         try:
-            prefs.save()
+            AppSettings.update(**{self.DUPLEX_PREFS[job]: row.get_active()})
         except OSError:
             pass
         self._update_duplex_rows()
@@ -1999,14 +2434,18 @@ class Window(Adw.ApplicationWindow):
         dlg.save(self, None, done)
 
     def cut_sheet(self, sheet):
-        from .cutter import build_job
+        from .cutter import MATERIALS, build_job
         cmds = self._cut_job(lambda: build_job(sheet, self._settings()))
         if cmds is None:
             return
+        o = self.proj.output
+        material = MATERIALS.get(o.cut_material, ("custom settings",))[0]
         self._confirm_cut(
             f"Cut Page {sheet.page}?",
             f"{sheet.title}: {sheet.summary}.\n\nPut the printed page {sheet.page} face up on the 12×12 in mat, "
-            "black square at the top-left corner, and load the mat with the arrow button."
+            "black square at the top-left corner, and load the mat with the arrow button.\n\n"
+            f"The blade is set for: {material}, force {o.cut_force}, depth {o.cut_depth}. If this sheet is on "
+            "other paper, cancel and change the Material first."
             + ("\n\nFold lines are creased with the embossing tool in tool "
                f"{self.proj.output.crease_holder}, so have it fitted." if sheet.creases and
                self.proj.output.crease_mode == "emboss" else ""),
@@ -2017,10 +2456,10 @@ class Window(Adw.ApplicationWindow):
         from .cutter import render_test_sheet
         paper = self.proj.output.paper
         produce = lambda out, pages=None: render_test_sheet(out, paper, pages=pages)  # noqa: E731
-        printer = AppSettings.load().printer_inserts
+        printer = AppSettings.load().printer_front
         note = " Then put it on the mat with the black square at the top-left and press Cut next to Test Sheet."
         if printer:
-            self._send_to_printer(printer, "Cut test sheet", produce, False, {}, note)
+            self._send_to_printer(printer, "Cut test sheet", produce, False, self.paper_options("front"), note)
             return
         a4 = paper == "a4"
         self._print_pdf("Cut test sheet", produce,
@@ -2357,15 +2796,20 @@ class Window(Adw.ApplicationWindow):
     def _sheet_keys(self, mode) -> list[tuple[str, str]]:
         pages = getattr(self, "_job_pages", None) or {}
         keys = []
-        for job in (("inserts",) if mode == "cut" else tuple(JOBS)):
-            if job == "inserts" and not job_pieces(self.proj, job):
-                continue
-            if self.proj.output.disc_kind == {"labels": "printed", "discs": "label"}.get(job, "-"):
-                continue      # not the kind of disc this project uses
-            labels = pages.get(job) or ["…"]
-            for i, lab in enumerate(labels):
+        for job in (["inserts"] if job_pieces(self.proj, "inserts") else []) if mode == "cut" else \
+                project_jobs(self.proj):
+            name = job_name(self.proj, job)
+            labels = pages.get(job) or [("…", False)]
+            for i, (lab, back) in enumerate(labels):
+                if mode == "cut":       # named as in the list of sheets; a back is cut with its front
+                    if not back:
+                        keys.append((f"job:{job}:{i + 1}", f"Sheet {i + 1}: {lab}"))
+                    continue
                 n = f" {i + 1} of {len(labels)}" if len(labels) > 1 else ""
-                keys.append((f"job:{job}:{i + 1}", f"{JOBS[job]}{n}: {lab}"))
+                if lab.startswith(f"{name} pages "):
+                    lab = lab[len(name) + 1:]
+                keys.append((f"job:{job}:{i + 1}", name if f"{name}{n}".lower() == lab.lower()
+                             else f"{name}{n}: {lab}"))
         return keys or [("job:inserts:1", "Inserts: none turned on")]
 
     @staticmethod
@@ -2375,90 +2819,78 @@ class Window(Adw.ApplicationWindow):
             return label
         head, _, name = label.partition(": ")
         job, n = key.split(":")[1:]
-        if job == "inserts" and name != "…":
-            return name.removeprefix("Back of the sheet: ")
+        if job in ("inserts", "front", "tray"):
+            name = (name if name not in ("", "…") else head).removeprefix("Back of the sheet: ")
+            return name[:1].upper() + name[1:]
         return JOBS[job] + (f" {n}" if " of " in head else "")
 
-    PRINT_JOB_NAMES = {"inserts": ("Print Inserts", "Export Inserts PDF…"),
-                       "labels": ("Print Disc Labels", "Export Disc Labels PDF…"),
-                       "discs": ("Print on Discs", "Export Printable Disc PDF…")}
-
     def _current_job(self) -> str:
-        """The print job of what the preview is showing: inserts, labels or discs."""
+        """The print job of what the preview is showing."""
         dd = getattr(self, "piece_bar", None)
         keys = getattr(self, "_pkeys", None) or []
         i = dd.get_selected() if dd is not None else 0
         key = keys[i][0] if i < len(keys) else ""
         if key.startswith("job:"):
             return key.split(":")[1]
-        return {"disc_labels": "labels", "disc_print": "discs"}.get(key, "inserts")
+        return {"disc_labels": "labels", "disc_print": "discs"}.get(key, "front")
 
-    # what Print does for a piece: button label, name, job, and the pieces of the inserts job
+    # what Print does for a piece: button label, name, job, and the pieces of a paper job
     PRINT_TARGETS = {
-        "booklet": ("Print Booklet", "Booklet", "inserts", ["standard_front"]),
-        "card": ("Print Front Card", "Front Card", "inserts", ["standard_front"]),
-        "tray": ("Print Tray Card", "Tray Card", "inserts", ["standard_tray"]),
-        "slim": ("Print Slim Insert", "Slim Insert", "inserts", ["slim"]),
+        "booklet": ("Print Booklet", "Booklet", "front", ["standard_front"]),
+        "card": ("Print Front Card", "Front Card", "front", ["standard_front"]),
+        "tray": ("Print Tray Card", "Tray Card", "tray", ["standard_tray"]),
+        "slim": ("Print Slim Insert", "Slim Insert", "front", ["slim"]),
         "labels": ("Print Disc Labels", "Disc Labels", "labels", None),
-        "discs": ("Print Disc", "Printable Disc", "discs", None),
+        "discs": ("Print Disc", "Disc", "discs", None),
     }
     PIECE_TARGETS = {"booklet_outside": "booklet", "booklet_inside": "booklet", "card_front": "card",
                      "card_back": "card", "standard_tray": "tray", "tray_back": "tray", "slim": "slim",
                      "disc_labels": "labels", "disc_print": "discs"}
 
     def _print_target(self) -> str:
-        """What Print prints now: a key of PRINT_TARGETS, "all" (Global), or "sheet:<n>" (a
-        sheet of inserts, on the Print and Cut pages)."""
+        """What Ctrl+P prints now: a key of PRINT_TARGETS, "all" (Global, or the Album or Burn page), or
+        "job:<job>" (on the Print and Cut pages, the job whose sheet is shown)."""
+        if self._full_view():
+            return "all"
         keys = getattr(self, "_pkeys", None) or []
         i = self.piece_bar.get_selected()
         key = keys[i][0] if 0 <= i < len(keys) else "global"
         if key.startswith("job:"):
             _, job, n = key.split(":")
-            return f"sheet:{n}" if job == "inserts" else job
-        return self.PIECE_TARGETS.get(key, "all")
+            if job == "inserts":        # the Cut page numbers the front's and tray card's sheets together
+                job = "front" if int(n) <= front_page_count(self.proj) else "tray"
+            return f"job:{job}"
+        return self._piece_target(key) or "all"
+
+    def _piece_target(self, key) -> str:
+        return self.PIECE_TARGETS.get(key) or ("booklet" if key.startswith("booklet_") else "")
 
     def _targets(self) -> list[str]:
         """The things this project can print, in order."""
-        return list(dict.fromkeys(self.PIECE_TARGETS[k] for k, _ in preview_keys(self.proj)))
+        return list(dict.fromkeys(self._piece_target(k) for k, _ in preview_keys(self.proj)))
 
-    def _update_print_button(self):
-        """Name the header's Print button after what the preview shows, and put everything
-        else that can be printed, and the exports, in its menu."""
-        btn = getattr(self, "print_btn", None)
+    def _update_export_menu(self):
+        """Put what this project can export in the header's Export menu."""
+        btn = getattr(self, "export_btn", None)
         if btn is None:
             return
-        target, targets = self._print_target(), self._targets()
-        if getattr(self, "_print_btn_state", None) == (target, targets):
+        btn.set_sensitive(self.loaded)
+        jobs = project_jobs(self.proj)
+        items = [(f"{job_name(self.proj, job)} PDF…", f"win.export-{job}") for job in jobs]
+        if "front" in jobs and "tray" in jobs:
+            items.append(("All Inserts PDF…", "win.export-inserts"))
+        if getattr(self, "_export_items", None) == items:
             return
-        self._print_btn_state = (target, targets)
-        label = "Print All" if target == "all" else "Print Sheet" if target.startswith("sheet:") else \
-            self.PRINT_TARGETS[target][0]
-        btn.set_label(label)
-        self._print_tip = {"Print All": "Print everything in this project",
-                           "Print Sheet": "Print the sheet in the preview, both sides if it has two"}.get(
-                               label, f"{label}: what the preview is showing")
-        self._sync_hints()
-        menu, prints, exports = Gio.Menu(), Gio.Menu(), Gio.Menu()
-        if target != "all":
-            prints.append("Print All…", "win.print-all")
-        for key in targets:
-            if key != target:
-                prints.append(self.PRINT_TARGETS[key][0], f"win.print-target::{key}")
-        if target in self.PRINT_TARGETS and self.PRINT_TARGETS[target][3]:
-            exports.append(f"Export {self.PRINT_TARGETS[target][1]} PDF…", f"win.export-target::{target}")
-        jobs = {self.PRINT_TARGETS[key][2] for key in targets}
-        for job, (_, name) in self.PRINT_JOB_NAMES.items():
-            if job in jobs:
-                exports.append(name, f"win.export-{job}")
-        menu.append_section(None, prints)
-        menu.append_section(None, exports)
+        self._export_items = items
+        menu = Gio.Menu()
+        for label, action in items:
+            menu.append(label, action)
         btn.set_menu_model(menu)
 
     def _sync_hints(self):
         """Tooltips that name a shortcut, as it is set now."""
         now = shortcuts.current()
         for widget, tip, action in self._hints + [
-                (self.print_btn, getattr(self, "_print_tip", "Print"), "win.print"),
                 (self.zoom_btn, "Zoomed in: click to see the whole piece", "win.zoom-fit")]:
             keys = accel_text(now.get(action, []))
             widget.set_tooltip_text(tip + (f" ({keys})" if keys else ""))
@@ -2467,13 +2899,13 @@ class Window(Adw.ApplicationWindow):
         target = self._print_target()
         if target == "all":
             self.print_all()
-        elif target.startswith("sheet:"):
-            self.print_job("inserts", sheet=int(target[6:]))
+        elif target.startswith("job:"):
+            self.print_job(target[4:])
         else:
             self.print_target(target)
 
     def print_target(self, target, then=None):
-        if target in self.PRINT_TARGETS:
+        if target in self._targets():
             _, _, job, pieces = self.PRINT_TARGETS[target]
             self.print_job(job, pieces=pieces, then=then)
 
@@ -2481,27 +2913,23 @@ class Window(Adw.ApplicationWindow):
         target = self._print_target()
         if target in self.PRINT_TARGETS:
             self.export_target(target)
+        elif target.startswith("job:") and self._sheet_mode() == "print":
+            self.export_job(target[4:])
         else:
             self.export_job("inserts")
 
     def export_target(self, target):
-        if target in self.PRINT_TARGETS:
+        if target in self._targets():
             _, name, job, pieces = self.PRINT_TARGETS[target]
             self.export_job(job, pieces, name if pieces else "")
 
     def _print_all_jobs(self) -> list[tuple[str, str, str, bool]]:
         """(job, title, where it goes, whether to print it) for everything the project has."""
-        o, prefs, out = self.proj.output, AppSettings.load(), []
-        targets = self._targets()
-        inserts = [self.PRINT_TARGETS[k][1] for k in targets
-                   if self.PRINT_TARGETS[k][2] == "inserts" and self.PRINT_TARGETS[k][3][0] in job_pieces(self.proj, "inserts")]
-        for job, title, on in (("inserts", ", ".join(inserts), True),
-                               ("labels", "Disc Labels", o.disc_kind == "label" or "disc_labels" in o.pieces),
-                               ("discs", "Printable Discs", o.disc_kind == "printed")):
-            if title and any(self.PRINT_TARGETS[k][2] == job for k in targets):
-                name = getattr(prefs, f"printer_{job}")
-                pr = self._printer(name)
-                out.append((job, title, (pr.label if pr else name) or "The print dialog asks for a printer", on))
+        prefs, out = AppSettings.load(), []
+        for job in project_jobs(self.proj):
+            name = getattr(prefs, f"printer_{job}")
+            pr = self._printer(name)
+            out.append((job, job_name(self.proj, job), (pr.label if pr else name) or "The print dialog asks for a printer", True))
         return out
 
     def print_all(self):
@@ -2534,17 +2962,60 @@ class Window(Adw.ApplicationWindow):
         self.print_all_dialog = dlg
         dlg.present(self)
 
-    def _print_in_turn(self, jobs):
-        """Each job once the one before it was sent. A cancelled or failed one stops the rest."""
-        if jobs:
-            self.print_job(jobs[0], then=lambda: self._print_in_turn(jobs[1:]))
+    def _print_in_turn(self, jobs, before=""):
+        """Each job once the one before it was sent, stopping where the paper has to be changed.
+        A cancelled or failed one stops the rest."""
+        if not jobs:
+            return
+        job = jobs[0]
+
+        def go():
+            self.print_job(job, then=lambda: self._print_in_turn(jobs[1:], job))
+        if before and self._needs_paper_change(before, job):
+            self._ask_paper_change(before, job, go)
+        else:
+            go()
+
+    def _needs_paper_change(self, before, job) -> bool:
+        """Both go to the same printer, and not from different trays or on the same type of paper."""
+        prefs = AppSettings.load()
+        a, b = (getattr(prefs, f"printer_{j}") for j in (before, job))
+        if not a or a != b or "discs" in (before, job):   # the dialog asks, or the disc tray does
+            return False
+        if "labels" in (before, job):
+            return True
+        pa, pb = self.paper_options(before), self.paper_options(job)
+        slots = pa.get("InputSlot", ""), pb.get("InputSlot", "")
+        if slots[0] != slots[1] and all(x not in ("", "Auto") for x in slots):
+            return False
+        return not pa.get("MediaType") or pa.get("MediaType") != pb.get("MediaType")
+
+    def _ask_paper_change(self, before, job, go):
+        name = getattr(AppSettings.load(), f"printer_{job}")
+        pr = self._printer(name)
+        kind = "Avery 8692 label sheets" if job == "labels" else dict(self.paper_choices(job, "MediaType")).get(
+            self.paper_options(job).get("MediaType", ""), "") or "the paper"
+        if kind == "Printer's Default":
+            kind = "the paper"
+        dlg = Adw.AlertDialog(
+            heading="Change the Paper?",
+            body=f"When the {job_name(self.proj, before)} has finished printing, load {kind} for the "
+                 f"{job_name(self.proj, job)} in {pr.label if pr else name}.")
+        dlg.add_response("cancel", "Cancel the Rest")
+        dlg.add_response("print", f"Print {job_name(self.proj, job)}")
+        dlg.set_response_appearance("print", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("print")
+        dlg.set_close_response("cancel")
+        dlg.connect("response", lambda _d, r: go() if r == "print" else None)
+        self.paper_dialog = dlg
+        dlg.present(self)
 
     def _piece_picked(self):
         """The user picked a piece above the preview."""
         self._select(None)
         self._reset_zoom()
         self.schedule_preview(0)
-        self._update_print_button()
+        self._update_export_menu()
         self._sync_piece_settings()
 
     # what to show instead of a piece that the project no longer has
@@ -2564,6 +3035,9 @@ class Window(Adw.ApplicationWindow):
             widget.set_visible(key in pieces)
         if key in ("disc_labels", "disc_print"):    # a disc has a track list only if asked for
             self.tracklist_group.set_visible(self.proj.style.disc_show_tracks)
+        o = self.proj.output
+        if "standard_front" not in o.pieces or o.standard_front != "booklet":
+            self.booklet_pages_row.set_visible(False)
         self._sync_credit_rows()
         if key != self._piece_key:
             self._piece_key = key
@@ -2575,6 +3049,7 @@ class Window(Adw.ApplicationWindow):
         try:
             for fn in self._track_loaders:
                 fn()
+            self._load_booklet_pages()
         finally:
             self._loading = was
 
@@ -2585,7 +3060,7 @@ class Window(Adw.ApplicationWindow):
         album = any(ln.strip() for ln in self.proj.credits)
         none = {True: "This album has none. Add them on the Album page, under Credits"
                       + (". Samples are under Track Details" if any(t.samples for t in tracks) else ""),
-                False: "No track has credits or samples. Add them on the Tracks page"}
+                False: "No track has credits or samples. Add them on the Album page, under Tracks"}
         for row, subtitle, is_album in self._credit_rows:
             has = album if is_album else details
             row.set_sensitive(has)
@@ -2606,7 +3081,42 @@ class Window(Adw.ApplicationWindow):
                 setattr(tl, k, v)
             self.proj.style.set_track_layout(piece, tl)
 
+    _printing = False
+
+    def _set_printing(self, busy: bool):
+        """A job is being sent: the Print buttons wait for it."""
+        self._printing = busy
+        for name in ("print", "print-all"):
+            self.lookup_action(name).set_enabled(self.loaded and not busy)
+        self._sync_jobs()
+
+    def _sync_jobs(self):
+        """Offer only the print jobs this project has."""
+        jobs = project_jobs(self.proj)
+        for job, group in getattr(self, "_job_groups", {}).items():
+            group.set_visible(job in jobs)
+        for job, text in (("front", "The booklet can have thinner paper than the tray card"),
+                          ("tray", "Card stock or photo paper holds the spines' folds")):
+            if job in getattr(self, "_job_groups", {}):
+                name = job_name(self.proj, job)
+                self._job_groups[job].set_title(name)
+                self._job_groups[job].set_description(text if name in ("Booklet", "Tray Card") else "")
+        if getattr(self, "share_row", None) is not None:
+            o = self.proj.output
+            self.share_row.set_visible(o.standard_front == "single" and
+                                       {"standard_front", "standard_tray"} <= set(o.pieces))
+            self._update_duplex_rows()
+        for job in JOBS:
+            for name in (f"print-{job}", f"export-{job}"):
+                act = self.lookup_action(name)
+                if act:
+                    act.set_enabled(self.loaded and job in jobs and not (name.startswith("print") and self._printing))
+        act = self.lookup_action("export-inserts")
+        if act:
+            act.set_enabled(self.loaded and bool(job_pieces(self.proj, "inserts")))
+
     def refresh_preview_keys(self):
+        self._sync_jobs()
         sel = self.piece_bar.get_selected()
         cur = self._pkeys[sel][0] if self._pkeys and sel < len(self._pkeys) else None
         mode = self._sheet_mode()
@@ -2626,7 +3136,7 @@ class Window(Adw.ApplicationWindow):
         if cur not in keys:
             self._reset_zoom()
             self.schedule_preview(0)
-        self._update_print_button()
+        self._update_export_menu()
         self._sync_piece_settings()
 
     def schedule_preview(self, delay=300):
@@ -2636,6 +3146,8 @@ class Window(Adw.ApplicationWindow):
 
     def _render_preview(self):
         self._preview_src = None
+        if self._full_view():
+            return False
         i = self.piece_bar.get_selected()
         if not self._pkeys or i >= len(self._pkeys):
             return False
@@ -2646,7 +3158,7 @@ class Window(Adw.ApplicationWindow):
         gen = self._preview_gen
         self.preview_spinner.set_visible(True)
 
-        auto = bool(getattr(self, "auto_duplex_row", None)) and self._auto_duplex()
+        auto = key.startswith("job:") and self._auto_duplex(key.split(":")[1])
         # printable discs show as they will print, with the tone correction
         adjust = (lambda im: simulate_disc(im, snap.output)) if key == "disc_print" or \
             key.startswith("job:discs:") else None
@@ -2667,13 +3179,13 @@ class Window(Adw.ApplicationWindow):
                     if auto:
                         snap.output.inside_rotate_180 = snap.output.card_back_rotate_180 = False
                     labels = {}
-                    for j in JOBS:           # every job's sheets, for the list
-                        pg: list = []
+                    for j in dict.fromkeys([job] if job == "inserts" else [job] + project_jobs(snap)):
+                        pg: list = []        # every job's sheets, for the list
                         if j == job:
                             data = render_job_preview([snap], j, n, hits=hits, pages=pg)
-                        elif j != "inserts" or job_pieces(snap, j):
+                        else:
                             render_job_preview([snap], j, 0, pages=pg)
-                        labels[j] = [x["label"] for x in pg]
+                        labels[j] = [(x["label"], x["side"] == "back") for x in pg]
                     res = pdf_to_texture(data, long_edge=long_edge, page_size=page,
                                          index=min(n, len(labels[job])) - 1, adjust=adjust)
                 elif key == "global":
@@ -2698,8 +3210,9 @@ class Window(Adw.ApplicationWindow):
             return False
         self.preview_error.set_visible(False)
         data, w, h, page, hits, labels = res
-        if labels is not None and labels != getattr(self, "_job_pages", None):
-            self._job_pages = labels      # what each job's sheets hold: the piece bar's names
+        known = getattr(self, "_job_pages", None) or {}
+        if labels is not None and {**known, **labels} != known:
+            self._job_pages = {**known, **labels}      # what each job's sheets hold: the piece bar's names
             if self._sheet_mode():
                 self.refresh_preview_keys()
         cv = self.canvas
@@ -2943,6 +3456,23 @@ class Window(Adw.ApplicationWindow):
             lambda es: setattr(es, "box_shape", self._fmt_shapes[r.get_selected()])))
         g.add(self.fmt_shape)
 
+        self.fmt_margins = g = Adw.PreferencesGroup(
+            title="Effect Margins", description="How much further from the text the effect reaches. "
+                                                "0: its normal margin; below 0: closer")
+        content.append(g)
+        self.fmt_mx = Adw.SpinRow.new_with_range(-10, 30, 0.5)
+        self.fmt_mx.set_title("Sides (mm)")
+        self.fmt_mx.set_digits(1)
+        self.fmt_mx.connect("notify::value", lambda r, _p: self._fmt_set(
+            lambda es: setattr(es, "effect_mx", round(r.get_value(), 1))))
+        g.add(self.fmt_mx)
+        self.fmt_my = Adw.SpinRow.new_with_range(-10, 30, 0.5)
+        self.fmt_my.set_title("Top and Bottom (mm)")
+        self.fmt_my.set_digits(1)
+        self.fmt_my.connect("notify::value", lambda r, _p: self._fmt_set(
+            lambda es: setattr(es, "effect_my", round(r.get_value(), 1))))
+        g.add(self.fmt_my)
+
         g = Adw.PreferencesGroup(title="Position", description="Moved from where the design puts it")
         content.append(g)
         self.fmt_dx = Adw.SpinRow.new_with_range(-250, 250, 0.5)
@@ -3012,6 +3542,10 @@ class Window(Adw.ApplicationWindow):
             self.fmt_ecol.set_sensitive(bool(es.effect_color))
             self.fmt_shape.set_selected(self._fmt_shapes.index(es.box_shape)
                                         if es.box_shape in self._fmt_shapes else 0)
+            # an outline hugs the letters: it has no margin
+            self.fmt_margins.set_visible((es.effect or st.text_effect) not in ("none", "outline"))
+            self.fmt_mx.set_value(es.effect_mx)
+            self.fmt_my.set_value(es.effect_my)
             self.fmt_dx.set_value(es.dx)
             self.fmt_dy.set_value(es.dy)
         finally:
@@ -3151,11 +3685,12 @@ class Window(Adw.ApplicationWindow):
             act = self.lookup_action(name)
             if act:
                 act.set_enabled(on)
-        for name in ("export", "print", "print-all", "print-inserts", "print-labels", "print-discs",
-                     "export-inserts", "export-labels", "export-discs"):
+        for name in ("export", "print", "print-all"):
             act = self.lookup_action(name)
             if act:
                 act.set_enabled(on)
+        self._sync_jobs()
+        self._update_export_menu()
 
     def show_preferences(self, page=""):
         """App-wide settings, in a window of their own (preferences.py)."""
@@ -3436,10 +3971,13 @@ class Window(Adw.ApplicationWindow):
             ("save-as", lambda *_: self.save_project(ask=True)),
             ("export", lambda *_: self.export_selected()),
             ("export-inserts", lambda *_: self.export_job("inserts")),
+            ("export-front", lambda *_: self.export_job("front")),
+            ("export-tray", lambda *_: self.export_job("tray")),
             ("export-labels", lambda *_: self.export_job("labels")),
             ("export-discs", lambda *_: self.export_job("discs")),
             ("print", lambda *_: self.print_selected()),
-            ("print-inserts", lambda *_: self.print_job("inserts")),
+            ("print-front", lambda *_: self.print_job("front")),
+            ("print-tray", lambda *_: self.print_job("tray")),
             ("print-labels", lambda *_: self.print_job("labels")),
             ("print-discs", lambda *_: self.print_job("discs")),
             ("close-album", lambda *_: self._confirm_discard(self.close_album)),
@@ -3464,13 +4002,10 @@ class Window(Adw.ApplicationWindow):
             ("zoom-out", lambda *_: self._zoom(0.8)),
             ("zoom-fit", lambda *_: self._reset_zoom()),
             ("preferences", lambda *_: self.show_preferences()),
+            ("renumber", lambda *_: self.renumber()),
         ]:
             act = Gio.SimpleAction.new(name, None)
             act.connect("activate", cb)
-            self.add_action(act)
-        for name, cb in (("print-target", self.print_target), ("export-target", self.export_target)):
-            act = Gio.SimpleAction.new(name, GLib.VariantType.new("s"))
-            act.connect("activate", lambda _a, v, f=cb: f(v.get_string()))
             self.add_action(act)
         for name, _ in shortcuts.PAGES:
             act = Gio.SimpleAction.new(f"page-{name}", None)
@@ -3507,11 +4042,11 @@ class Window(Adw.ApplicationWindow):
 
     def _step_piece(self, by):
         i = self.piece_bar.get_selected() + by
-        if self.loaded and 0 <= i < len(self._pkeys):
+        if self.loaded and not self._full_view() and 0 <= i < len(self._pkeys):
             self.piece_bar.set_selected(i)
 
     def _zoom(self, factor):
-        if self.loaded:
+        if self.loaded and not self._full_view():
             self.canvas.zoom_at(factor)
             self._zoom_changed()
 
@@ -3674,6 +4209,8 @@ class Window(Adw.ApplicationWindow):
         self.load_into_ui()
         missing = [k for k in ("front", "back", "inside", "disc", "tray_inside")
                    if getattr(proj.images, k) and not Path(getattr(proj.images, k)).exists()]
+        missing += [f"booklet page {i}" for i, pg in enumerate(proj.booklet, 4)
+                    if pg.image and not Path(pg.image).exists()]
         if missing:
             self.toast("Some artwork can't be found: " + ", ".join(missing), timeout=6)
 
@@ -3731,7 +4268,7 @@ class Window(Adw.ApplicationWindow):
             if not path:
                 self.toast("Choose a location that can be written as a file.")
                 return
-            self.print_btn.set_sensitive(False)
+            self.export_btn.set_sensitive(False)
 
             def work():
                 try:
@@ -3742,7 +4279,7 @@ class Window(Adw.ApplicationWindow):
                 GLib.idle_add(finish, err)
 
             def finish(err):
-                self.print_btn.set_sensitive(True)
+                self.export_btn.set_sensitive(True)
                 if err:
                     self.toast(f"Export failed: {err}", timeout=6)
                     return False
@@ -3768,7 +4305,7 @@ class Window(Adw.ApplicationWindow):
 
     def _job_title(self, snaps, job) -> str:
         names = "  +  ".join(" - ".join(x for x in (sp.artist, sp.title) if x) or "CD" for sp in snaps)
-        return f"{names} ({JOBS[job].lower()})"
+        return f"{names} ({job_name(snaps[0], job).lower()})"
 
     def _job_snaps(self, job, pieces=None):
         """The album for a job (see _snapshots), or None with a message. *pieces*: only these inserts."""
@@ -3777,7 +4314,7 @@ class Window(Adw.ApplicationWindow):
             return None
         if pieces:
             snaps[0].output.pieces = list(pieces)
-        if job == "inserts" and not job_pieces(snaps[0], job):
+        if job in ("inserts", "front", "tray") and not job_pieces(snaps[0], job):
             self.toast("Turn on at least one piece under Inserts on the Print page.")
             self.pages.set_visible_child_name("print")
             return None
@@ -3790,75 +4327,54 @@ class Window(Adw.ApplicationWindow):
         names = [" - ".join(x for x in (sp.artist, sp.title) if x) or "cd" for sp in snaps]
         name = "".join(ch for ch in " + ".join(names) if ch not in '/\\:*?"<>|') + \
             (f" - {what.lower()}" if what else
-             {"inserts": "", "labels": " - disc labels", "discs": " - printable disc"}[job]) + ".pdf"
-        self._save_pdf(f"Export {what or JOBS[job]} PDF", name, lambda p: render_job(snaps, job, p),
+             "" if job == "inserts" else f" - {job_name(snaps[0], job).lower()}") + ".pdf"
+        self._save_pdf(f"Export {what or job_name(snaps[0], job)} PDF", name, lambda p: render_job(snaps, job, p),
                        "Wrote {name}. Print at 100% / Actual size.")
 
-    @staticmethod
-    def _one_sheet(snaps, n, out, pages=None):
-        """Sheet *n* (a page of the inserts job, counted from 1) with its other side, as a PDF."""
-        import io
-        from . import printing
-        buf, info = io.BytesIO(), []
-        render_job(snaps, "inserts", buf, pages=info)
-        i = min(max(n, 1), len(info)) - 1
-        if info[i].get("side") == "back" and i:
-            i -= 1
-        keep = [i, i + 1] if info[i].get("side") == "front" and i + 1 < len(info) \
-            and info[i + 1].get("side") == "back" else [i]
-        data = printing.extract(buf.getvalue(), keep)
-        if hasattr(out, "write"):
-            out.write(data)
-        else:
-            Path(out).write_bytes(data)
-        if pages is not None:
-            pages[:] = [info[k] for k in keep]
-
-    def print_job(self, job, pieces=None, sheet=0, then=None):
+    def print_job(self, job, pieces=None, then=None):
         """Send a job to its printer (Print page), or through the print dialog if none is set.
-        *pieces*: only these inserts; *sheet*: only this sheet of them; then() follows once it is sent."""
+        *pieces*: only these inserts; then() follows once it is sent."""
         snaps = self._job_snaps(job, pieces)
         if not snaps:
             return
+        on = job        # whose printer and paper: a tray card that shares the front card's has those
+        if job == "tray" and shares_sheets(self.proj.output):
+            on = "front"
         prefs = AppSettings.load()
-        printer = getattr(prefs, f"printer_{job}")
+        printer = getattr(prefs, f"printer_{on}")
         title = self._job_title(snaps, job)
         n_discs = sum(len(sp.discs) or 1 for sp in snaps) * max(1, self.proj.output.disc_copies)
         note = ""
         if job == "discs":
             note = f" Load the disc tray when the printer asks ({n_discs} disc{'s' if n_discs != 1 else ''})."
         o = self.proj.output
-        if pieces and o.cut_marks and o.standard_front == "single" and \
-                {"standard_front", "standard_tray"} <= set(o.pieces) and pieces[0] in o.pieces:
+        if pieces and o.cut_marks and shares_sheets(o) and pieces[0] in o.pieces:
             note = " Printed on its own, it isn't where the Cut page expects it: to cut it there, " \
                    "turn the other piece off on the Print page."
 
         def produce(out, pages=None):
-            if sheet:
-                self._one_sheet(snaps, sheet, out, pages)
-            else:
-                render_job(snaps, job, out, pages=pages)
+            render_job(snaps, job, out, pages=pages)
         if not printer:      # ask in the print dialog
             if job == "discs":
                 self.print_disc(then=then)
                 return
-            a4 = job == "inserts" and self.proj.output.paper == "a4"
+            a4 = (o.tray_paper or o.paper if job == "tray" else o.paper if job == "front" else "") == "a4"
             self._print_pdf(title, produce,
                             Gtk.PaperSize.new(Gtk.PAPER_NAME_A4 if a4 else Gtk.PAPER_NAME_LETTER),
                             {"PPDName": "A4" if a4 else "Letter", "Name": "iso_a4" if a4 else "na_letter"},
                             sent_msg="Sent to {printer}." + note, then=then)
             return
-        auto = job == "inserts" and self._auto_duplex()
+        auto = self._auto_duplex(on)
         if auto:      # the printer turns the sheets over itself: no manual rotation
             for sp in snaps:
                 sp.output.inside_rotate_180 = sp.output.card_back_rotate_180 = False
-        options = dict(DISC_OPTIONS) if job == "discs" else {}
+        options = dict(DISC_OPTIONS) if job == "discs" else self.paper_options(on)
         self._send_to_printer(printer, title, produce, auto, options, note, then)
 
     def _send_to_printer(self, printer, title, produce, auto, options, note="", then=None):
         import io
         from . import printing
-        self.print_btn.set_sensitive(False)
+        self._set_printing(True)
         self.toast(f"Sending to {printer}…", timeout=3)
 
         def work():
@@ -3872,7 +4388,7 @@ class Window(Adw.ApplicationWindow):
             GLib.idle_add(done, res, err)
 
         def done(sent, err):
-            self.print_btn.set_sensitive(True)
+            self._set_printing(False)
             if err is not None:
                 self.toast(f"Printing failed: {err}", timeout=8)
             elif sent.held:
@@ -4007,7 +4523,7 @@ class Window(Adw.ApplicationWindow):
             if not printer.accepts_pdf():
                 self.toast(f"{printer.get_name()} doesn't accept PDF; use Export PDF instead.", timeout=6)
                 return
-            self.print_btn.set_sensitive(False)
+            self._set_printing(True)
             import tempfile
             fd, path = tempfile.mkstemp(prefix="discdesign-", suffix=".pdf")
             import os
@@ -4023,19 +4539,19 @@ class Window(Adw.ApplicationWindow):
 
             def send(err):
                 if err:
-                    self.print_btn.set_sensitive(True)
+                    self._set_printing(False)
                     self.toast(f"Printing failed: {err}", timeout=6)
                     return False
                 job = Gtk.PrintJob.new(title, printer, settings, setup)
                 try:
                     job.set_source_file(path)
                 except GLib.Error as e:
-                    self.print_btn.set_sensitive(True)
+                    self._set_printing(False)
                     self.toast(f"Printing failed: {e.message}", timeout=6)
                     return False
 
                 def sent(j, e):
-                    self.print_btn.set_sensitive(True)
+                    self._set_printing(False)
                     try:
                         os.unlink(path)
                     except OSError:
@@ -4096,7 +4612,7 @@ class Window(Adw.ApplicationWindow):
             if code != 0:
                 return
             token = results.get("token", 0)
-            self.print_btn.set_sensitive(False)
+            self._set_printing(True)
             fd, path = tempfile.mkstemp(prefix="discdesign-", suffix=".pdf")
             os.close(fd)
 
@@ -4110,7 +4626,7 @@ class Window(Adw.ApplicationWindow):
 
             def send(err):
                 if err:
-                    self.print_btn.set_sensitive(True)
+                    self._set_printing(False)
                     self.toast(f"Printing failed: {err}", timeout=6)
                     return False
                 fds = Gio.UnixFDList()
@@ -4120,7 +4636,7 @@ class Window(Adw.ApplicationWindow):
                 os.unlink(path)            # the portal holds its own descriptor
 
                 def done(code, _results):
-                    self.print_btn.set_sensitive(True)
+                    self._set_printing(False)
                     if code == 0:
                         self.toast(sent_msg.format(printer="the printer"), timeout=8)
                         if then:
@@ -4147,8 +4663,8 @@ class Window(Adw.ApplicationWindow):
         if not snaps:
             return
         names = [" - ".join(x for x in (sp.artist, sp.title) if x) or "disc" for sp in snaps]
-        name = "".join(ch for ch in " + ".join(names) if ch not in '/\\:*?"<>|') + " - printable disc.pdf"
-        self._save_pdf("Export Printable Disc PDF", name, lambda p: render_disc_pdf(snaps, p),
+        name = "".join(ch for ch in " + ".join(names) if ch not in '/\\:*?"<>|') + " - disc.pdf"
+        self._save_pdf("Export Disc PDF", name, lambda p: render_disc_pdf(snaps, p),
                        "Wrote {name}. Print it to the disc tray at 100%, 120 × 120 mm.")
 
     def export_disc_test(self):
@@ -4265,7 +4781,7 @@ class Window(Adw.ApplicationWindow):
         """Print the duplex test to the inserts printer, stopping for the sheet to be turned
         over (even on a two-sided printer: it tests turning by hand); with no printer set, save it."""
         paper = self.proj.output.paper
-        printer = AppSettings.load().printer_inserts
+        printer = AppSettings.load().printer_front
         if printer:
             media = "iso_a4_210x297mm" if paper == "a4" else "na_letter_8.5x11in"
             self._send_to_printer(printer, "Duplex test" + (" - cards" if cards else ""),

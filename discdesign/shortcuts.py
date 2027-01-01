@@ -3,8 +3,7 @@ from __future__ import annotations
 
 from .settings import AppSettings
 
-PAGES = [("album", "Album"), ("tracks", "Tracks"), ("art", "Artwork"), ("style", "Style"),
-         ("print", "Print"), ("cut", "Cut"), ("burn", "Burn")]
+PAGES = [("album", "Album"), ("style", "Style"), ("print", "Print"), ("cut", "Cut"), ("burn", "Burn")]
 
 # group -> [(action, title, default accelerators)]
 SHORTCUTS = {
@@ -20,7 +19,8 @@ SHORTCUTS = {
         ("win.print", "Print What's Selected", ["<Control>p"]),
         ("win.print-all", "Print All", ["<Control><Shift>p"]),
         ("win.export", "Export What's Selected as PDF", ["<Control>e"]),
-        ("win.print-inserts", "Print Inserts", []),
+        ("win.print-front", "Print Booklet or Front", []),
+        ("win.print-tray", "Print Tray Card", []),
         ("win.print-labels", "Print Disc Labels", []),
         ("win.print-discs", "Print on Discs", []),
         ("win.print-test-sheet", "Print the Cut Test Sheet", []),

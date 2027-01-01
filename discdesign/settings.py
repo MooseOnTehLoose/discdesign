@@ -58,10 +58,14 @@ class AppSettings:
     nudge_mm: float = 0.5           # arrow keys move an element this far
     nudge_big_mm: float = 5.0       # and with Shift
     # the printer each print job goes to (a CUPS queue; "" = choose in the print dialog)
-    printer_inserts: str = ""
+    printer_front: str = ""         # the booklet, front card or slim insert
+    printer_tray: str = ""          # the tray card
     printer_labels: str = ""
     printer_discs: str = ""
-    auto_duplex: bool = True        # inserts: let a two-sided printer print both sides
+    # the paper in it: job -> {"MediaType": ..., "InputSlot": ...}, as the printer names them
+    printer_paper: dict = field(default_factory=dict)
+    auto_duplex: bool = True        # let a two-sided printer print both sides: the front's
+    auto_duplex_tray: bool = True   # and the tray card's
 
     def bio_sources(self) -> list[str]:
         """The enabled biography sources, in the order they are tried."""
@@ -75,6 +79,10 @@ class AppSettings:
             return cls()
         if not isinstance(data, dict):
             return cls()
+        if "printer_inserts" in data:       # older settings: one printer for all the inserts
+            for job in ("front", "tray"):
+                data.setdefault(f"printer_{job}", data["printer_inserts"])
+            data.setdefault("auto_duplex_tray", data.get("auto_duplex", True))
         types = {k: type(v) for k, v in cls().__dict__.items()}
         data = {k: float(v) if types.get(k) is float and type(v) is int else v for k, v in data.items()}
         return cls(**{k: v for k, v in data.items() if k in types and isinstance(v, types[k])})

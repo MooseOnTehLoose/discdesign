@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import http.client
 import os
+import re
 import socket
 import struct
+import urllib.parse
 from dataclasses import dataclass, field
 
 # operations
@@ -160,6 +162,29 @@ def _send(path: str, body: bytes, timeout: float = 10.0) -> tuple[int, list]:
     if resp.status != 200:
         raise IPPError(f"CUPS answered {resp.status} {resp.reason}")
     return _parse(data)
+
+
+def paper_choices(printer: str, timeout: float = 5.0) -> dict[str, list[tuple[str, str]]]:
+    """What the printer can be told about its paper, from its CUPS description (PPD):
+    {"MediaType": [(choice, name)], "InputSlot": [...]}, without the disc tray."""
+    try:
+        conn = _connection(timeout)
+        conn.request("GET", f"/printers/{urllib.parse.quote(printer)}.ppd")
+        resp = conn.getresponse()
+        text = resp.read().decode("utf-8", "replace") if resp.status == 200 else ""
+        conn.close()
+    except (OSError, http.client.HTTPException):
+        text = ""
+    return _paper_choices(text)
+
+
+def _paper_choices(ppd: str) -> dict[str, list[tuple[str, str]]]:
+    out: dict[str, dict[str, str]] = {"MediaType": {}, "InputSlot": {}}
+    for lang, option, choice, name in re.findall(
+            r"^\*(en(?:_US)?\.)?(MediaType|InputSlot) ([^\s/:]+)(?:/([^:\n]*))?:", ppd, re.M):
+        if choice != "Disc" and (lang or choice not in out[option]):
+            out[option][choice] = name.strip() or choice
+    return {k: list(v.items()) for k, v in out.items()}
 
 
 def _user() -> str:

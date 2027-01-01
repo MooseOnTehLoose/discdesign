@@ -44,7 +44,7 @@ Main menu → *Preferences* (Ctrl+,) has the settings that aren't part of one pr
 - **General**: light or dark, reopening the last project, the music folder, arrow key steps.
 - **Keyboard Shortcuts**: click one and press the new keys (Backspace for none).
 - **New Projects** and **New Project Style**: the case, disc and look new projects start with.
-- **Printing**, **Disc Labels**, **Printable Discs**, **Cutting**, **Burning**: printers, paper, marks,
+- **Printing**, **Disc Labels**, **Disc**, **Cutting**, **Burning**: printers, paper, marks,
   alignment, cutter and burning settings. These are for new projects, and a change is also applied
   to the open project. Until you change one, new projects copy the open project's settings.
 - **Online Lookup**: biography sources and keys.
@@ -84,28 +84,55 @@ offered, and a font that refuses embedding prints in Sans.
 
 In a clear jewel case the back of the tray card sits right under the disc and shows through
 the tray. Turn on **Print Tray Card Inside** (New Project, or Style → Global → Case) to print art there:
-the *Tray Card Inside* image (Artwork page), else the booklet inside image, else the front
+the *Tray Card Inside* image (Album page), else the booklet inside image, else the front
 cover, over the whole card; with no art at all, the album's title in the middle. Its parts can
 be moved, formatted or hidden like any other. It prints on the back of the tray card's sheet,
 mirrored to land behind the tray card when the sheet is turned over left-right (automatically
 on a two-sided printer, or by hand). `discdesign render --tray-back` does the same.
 
-## Printing: three jobs, three printers
+## Positioning artwork
 
-What prints needs three kinds of media, so it goes out as three print jobs, each to its own
-printer (Print page; the choice is kept for this computer, not in the project):
+Images are cropped to fit where they go. The pencil on an image (Album page; on the Style page for an added
+booklet page's picture) opens it to drag into place and zoom (scroll, pinch, the slider, or the arrow, + and −
+keys). What is dim is cropped off, and the pink line is where the piece is cut out. An image that is used in
+several places has one position for all of them; the list beside the slider shows each.
 
-- **Inserts**: the standard case front (booklet or single card, Style page), tray card and
-  slim insert, on photo paper or card stock. The slim insert is off by default, and turning
-  it on turns off the standard case pieces (and back): a case takes one or the other.
+## Longer booklets
+
+Style → Global → Case → **Booklet Pages** makes a booklet of 4 to 24 pages, four to each folded sheet.
+The cover, track list, credits and back stay as they are; the pages between have buttons of their own in the
+bar across the top (*Pages 4–5* ...), and on the Style page each takes a picture, a heading and text, such as
+lyrics. The sheets print with their pages in the right order for folding: put them together with the cover
+outside, fold, and staple along the fold if you like. On thick paper the inner pages stick out a little
+at the edge, and a jewel case only holds so much, so use thinner paper for a long one.
+
+On the Cut page one *Material* is set at a time: change it between the booklet's sheets and the tray card's
+when they are on different paper.
+
+## Printing: a printer and paper for each job
+
+What prints needs different media, so it goes out as separate print jobs, each with its own
+printer and paper (Print page; kept for this computer, except the paper size, which is the project's):
+
+- **Booklet** (or **Front Card**, or **Slim Insert**): thinner paper suits a booklet, above all a long
+  one. The slim insert is off by default, and turning it on turns off the standard case pieces (and
+  back): a case takes one or the other.
+- **Tray Card**: card stock or photo paper. A *single* front card shares its sheet, and so its paper,
+  unless *Front Card and Tray Card on One Sheet* is off or their paper sizes differ.
 - **Disc labels**: Avery 8692 sheets. *Label Position* prints one label, at 1 (top) or 2 (bottom), so
   a half-used sheet can go through again for the next CD; *Both* prints the same label twice.
   With several discs, they fill the sheets starting from that position.
-- **Printable discs**: the disc tray (120 × 120 mm, media "Disc", high quality).
+- **Disc**: printable discs, in the disc tray (120 × 120 mm, media "Disc", high quality).
+
+Only what the project has is offered: the insert pieces that are switched on, and either disc
+labels or the disc, by its *Disc Type* (Style → Disc).
+
+*Paper Type* and *Paper Source* list what the chosen printer offers, and are sent with the job. When two
+jobs of **Print All** go to the same printer on different paper, it stops for you to change the paper.
 
 Each job's **Print** button sends it straight to its printer through CUPS (no dialog; "Ask
-each time" opens the print dialog instead). The header's **Print** button prints the
-inserts; its menu has the other jobs and **Export … PDF** for each job.
+each time" opens the print dialog instead). **Export**, next to **Save**,
+saves any of the jobs as a PDF instead.
 
 With a printer that prints both sides (e.g. Canon TS702a) and *Print Both Sides
 Automatically* on, booklets go as a two-sided job turned over on the short edge, card
@@ -113,11 +140,15 @@ sheets with track-list backs on the long edge, and one-sided sheets as a separat
 one-sided job, so nothing lands on the back of something else. Other printers get *Two-Sided
 by Hand* (print side 1, reload, print side 2) with its test sheets.
 
+The **Album** page uses the whole window for the album itself: its details, artwork and tracks, with the credits
+and notes down the right (below them in a narrow window), and so does the **Burn** page. Every track is one line with its samples beside the title; click them
+(or **Show All Samples**) for the full list, one sample per line, and the track's credits. The other pages show a preview of the pieces beside them.
+
 The bar across the top has **Global** and a button for each piece (booklet outside, booklet inside,
 tray card, disc ...). *Global* shows every piece at once (click one to go to it), and the **Style** page
 then has what they share: text, colours, track lengths, case and saved designs. With a piece chosen, the
 Style page has only that piece's own settings. On the **Print** page it has every sheet of every job as it prints (marks
-included); on the **Cut** page it shows the insert sheets with the cut (magenta) and fold
+included); on the **Cut** page it shows the insert sheets (only their fronts: a back is cut with its front) with the cut (magenta) and fold
 (blue) lines; click a sheet in the Cut list to show it. Front cards, tray cards and slim
 inserts share a sheet when they fit: with registration marks a front card and a tray card fit
 on one US Letter or A4 sheet. Registration marks are on by default for new albums; projects
@@ -138,6 +169,9 @@ its options replace the page on the left (**Return To Design** or Esc goes back)
   *Soft shade* (a soft-edged scrim of the effect colour) cover the whole element at once.
   *Effect Strength* (Style → Global → Text, 50% by default, or per element) sets how strong those three are:
   drag the slider or type a percentage in the box beside it.
+- **Effect Margins** (shown when the element has an effect other than *Outline*): how many mm further
+  from the text the effect reaches, at the sides and at the top and bottom. 0 is its normal margin,
+  below 0 is closer. On curved text, the sides are the ends of the curve.
 - **Position**: drag the element, use the arrow keys (0.5 mm; Shift: 5 mm), or type the
   distance in mm. **Reset This Element** puts it back.
 
@@ -193,7 +227,7 @@ are kept in `$XDG_CONFIG_HOME/discdesign/designs/` (Flatpak:
   (inside the Flatpak, `~/.var/app/io.github.MooseOnTehLoose.discdesign/config/discdesign/`),
   readable only by you.
 - **WhoSampled**, the most complete sample database, has no public API and blocks scripts,
-  so *Find Samples on WhoSampled* (Album page) opens the album's page there in your browser
+  so *Find Samples* (Album page) opens the album's page there in your browser
   together with a paste window: on the page press Ctrl+A, Ctrl+C, then Ctrl+V (or *Paste*) in
   the window. It reads the HTML the browser puts on the clipboard, so the page's links come too:
   each track is matched by its title or its WhoSampled address (ignoring case and punctuation),
@@ -237,6 +271,7 @@ most once a second, so a sample-heavy album can take a minute or two. Set
 ```
 
 `render` options: `--pieces standard_front standard_tray disc_labels` (or `slim`), `--paper letter|a4`,
+`--tray-paper letter|a4` (the tray card's own), `--booklet-pages N`,
 `--single-front`, `--single-back` (track list on the card's back), `--no-crop-marks`,
 `--rotate-inside`, `--rotate-card-backs`, `--label-offset X Y`, `--label-position 1|2|both`, `--outlines`. With two sources,
 the first album's saved print settings apply to both.
@@ -246,12 +281,12 @@ three), `--outer MM` (printable diameter, default 117.5), `--inner MM` (unprinte
 for hub-printable discs; about 41 for others), `--offset X Y` (tray alignment, + = right/down),
 `--copies N`, `--media matte|glossy`, `--tone PCT` (tone correction, default 100; 0 = off), `--lp-option NAME=VALUE`, `--test`.
 
-The GUI (GTK 4 + libadwaita) has pages for album info/credits/notes, tracks (edit, reorder,
-add discs), artwork, style (themes, colours, fonts, darkening of art behind text) and print
+The GUI (GTK 4 + libadwaita) has pages for the album (info, credits, notes, artwork, and
+tracks: edit, reorder, add discs), style (themes, colours, fonts, darkening of art behind text) and print
 settings, with a live preview of every piece. Projects save as JSON. Folders and images are
 chosen with the desktop's file chooser, so network locations from Files (SMB, SFTP, NFS,
 WebDAV) work. You can also drag an album folder onto the window, or an image onto an
-artwork row.
+artwork tile.
 
 Requires Python 3.10+, `reportlab`, `mutagen`, `Pillow`, `pypdfium2` (preview), and for the GUI
 GTK 4.10+, libadwaita 1.7+ and PyGObject. Those come from your distribution (e.g.
@@ -289,7 +324,7 @@ disc page goes to the printer as a 600 dpi image, clipped to the printable ring.
 how the disc will look at the chosen correction: the design itself at 100%, darker (glossy) or
 lighter (matte) below that.
 
-1. Send the job (GUI: *Print → Printable Discs → Print on Disc…*, or `discdesign disc … --print`).
+1. Send the job (GUI: *Print → Disc → Print*, or `discdesign disc … --print`).
 2. Wait for the printer to ask for the disc. Then take the multi-purpose tray from the back
    of the cassette, put the disc on it print side up, and slide it in up to the arrows.
    Don't insert the tray before the printer asks, or it is ejected. If you wait too long,
@@ -322,7 +357,7 @@ disc page goes to the printer as a 600 dpi image, clipped to the printable ring.
 how the disc will look at the chosen correction: the design itself at 100%, darker (glossy) or
 lighter (matte) below that.
 
-1. Send the job (GUI: *Print → Printable Discs → Print on Disc…*, or `discdesign disc … --print`).
+1. Send the job (GUI: *Print → Disc → Print*, or `discdesign disc … --print`).
 2. Wait for the printer to ask for the disc. Then take the multi-purpose tray from the back
    of the cassette, put the disc on it print side up, and slide it in up to the arrows.
    Don't insert the tray before the printer asks, or it is ejected. If you wait too long,
@@ -356,12 +391,11 @@ so saved projects can find their artwork again. Your system fonts are used throu
 
 ## Printing directly
 
-The **Print** button (Ctrl+P) prints what the preview is showing, and is named after it: *Print
-Booklet* (both sides), *Print Tray Card*, *Print Disc Labels*, *Print Disc* and so on. A piece printed
-this way is alone on its sheet. On the Print and Cut pages it prints the sheet you are looking at. Under
-Global it is **Print All** (Ctrl+Shift+P): choose from the list of what the project has, and each job
-goes to its own printer after the one before it was sent. The arrow next to it has the other pieces
-and the PDF exports.
+Each job has a **Print** button on the Print page. Ctrl+P prints what the preview is showing: the piece
+chosen on the Style page (alone on its sheet), or the job whose sheet is shown on the Print and Cut pages.
+**Print All** (Ctrl+Shift+P) lists what the project has, and each job goes to its own printer after the
+one before it was sent. **Export**, to the right of **Save**, saves a job as a PDF; Ctrl+E exports what the
+preview is showing.
 
 Printers are chosen on the Print page or in Preferences; without one, the system print dialog
 opens. The pages go to CUPS as they are, with scaling turned off (`print-scaling=none`), so they

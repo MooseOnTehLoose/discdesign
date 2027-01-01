@@ -36,6 +36,21 @@ class Disc:
         return sum(t.duration for t in self.tracks)
 
 
+MAX_CROP_ZOOM = 8.0
+
+
+def clean_crop(crop) -> list[float]:
+    """An image's [zoom, centre x, centre y]: zoom from 1 (as much of it as its shape allows),
+    the centre of what is kept as a fraction of the image. Empty: not moved or zoomed."""
+    try:
+        zoom, x, y = (float(v) for v in crop)
+    except (TypeError, ValueError):
+        return []
+    if not all(abs(v) < 1e6 for v in (zoom, x, y)):     # inf and nan too
+        return []
+    return [max(1.0, min(MAX_CROP_ZOOM, zoom)), max(0.0, min(1.0, x)), max(0.0, min(1.0, y))]
+
+
 @dataclass
 class Images:
     front: str = ""           # front cover / booklet front
@@ -43,6 +58,16 @@ class Images:
     inside: str = ""          # booklet inside background
     disc: str = ""            # disc label art (falls back to front)
     tray_inside: str = ""     # inside of the tray card, seen through a clear tray (falls back to inside, front)
+    crops: dict[str, list[float]] = field(default_factory=dict)   # the ones moved or zoomed: see clean_crop
+
+
+@dataclass
+class BookletPage:
+    """An added booklet page (Project.booklet): a picture, a heading and text, or any of them."""
+    image: str = ""
+    crop: list[float] = field(default_factory=list)     # as in Images.crops
+    heading: str = ""
+    text: str = ""
 
 
 @dataclass
@@ -56,6 +81,8 @@ class ElementStyle:
     effect: str = ""         # "" = the album's text effect; else as Style.text_effect
     effect_color: str = ""   # "" = the album's outline colour
     effect_strength: float = -1.0   # < 0 = the album's; else as Style.effect_strength
+    effect_mx: float = 0.0   # the effect reaches this much further out at the sides, mm (< 0: closer)
+    effect_my: float = 0.0   # and above and below (box, frosted, blur and scrim)
     box_shape: str = ""      # "" = the album's box corners; rounded | square
     hidden: bool = False
 
@@ -211,6 +238,8 @@ class Output:
     paper: str = "letter"               # letter | a4
     standard_front: str = "booklet"     # booklet (4-panel, folded) | single (one card)
     single_back: bool = False           # single card: track list printed on its back
+    tray_paper: str = ""                # the tray card's paper size; "" = the same
+    share_sheets: bool = True           # a single front card and the tray card share a sheet (and its paper)
     tray_back: bool = False             # tray card: art printed on its inside (seen through a clear tray)
     pieces: list[str] = field(default_factory=lambda: [
         "standard_front", "standard_tray", "disc_labels"])   # slim: its own case, chosen instead
@@ -277,6 +306,9 @@ def apply_case(out: Output, case: str) -> None:
         out.tray_back = False           # nothing to see it through
 
 
+BOOKLET_SIZES = (4, 8, 12, 16, 20, 24)     # each folded sheet makes 4 pages
+
+
 @dataclass
 class Project:
     title: str = ""
@@ -295,6 +327,8 @@ class Project:
     bandcamp_url: str = ""              # the album's (or artist's) Bandcamp page, also a QR code
     discs: list[Disc] = field(default_factory=lambda: [Disc()])
     images: Images = field(default_factory=Images)
+    booklet_pages: int = 4              # pages of the folded booklet, cover included (BOOKLET_SIZES)
+    booklet: list[BookletPage] = field(default_factory=list)   # pages 4, 5 ... up to the one before the last
     style: Style = field(default_factory=Style)
     output: Output = field(default_factory=Output)
     source_folder: str = ""
@@ -307,6 +341,12 @@ class Project:
     @property
     def multi_disc(self) -> bool:
         return len(self.discs) > 1
+
+    def booklet_page(self, n: int) -> BookletPage:
+        """Added page *n* (4 or more) of the booklet, to read or change."""
+        while len(self.booklet) < n - 3:
+            self.booklet.append(BookletPage())
+        return self.booklet[n - 4]
 
     # ---- persistence -------------------------------------------------
     def to_dict(self) -> dict:
@@ -325,8 +365,16 @@ class Project:
             return klass(**{k: v for k, v in data.items() if k in names})
 
         p = build(cls, {k: v for k, v in d.items()
-                        if k not in ("discs", "images", "style", "output")})
+                        if k not in ("discs", "images", "booklet", "style", "output")})
         p.images = build(Images, d.get("images"))
+        crops = p.images.crops if isinstance(p.images.crops, dict) else {}
+        p.images.crops = {k: c for k, c in ((k, clean_crop(v)) for k, v in crops.items()) if c}
+        extra = d.get("booklet")
+        p.booklet = [build(BookletPage, x) for x in extra] if isinstance(extra, list) else []
+        for pg in p.booklet:
+            pg.crop = clean_crop(pg.crop)
+        if p.booklet_pages not in BOOKLET_SIZES:
+            p.booklet_pages = 4
         p.style = Style.from_dict(d.get("style"))
         p.output = build(Output, d.get("output"))
         if p.output.case_type not in [c[0] for c in CASES]:
