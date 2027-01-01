@@ -227,7 +227,7 @@ class NewProjectWizard(Adw.Dialog):
             self.cover.set_from_paintable(tex)
         else:
             self.cover.set_from_icon_name("image-x-generic-symbolic")
-        self.summary_row.set_subtitle("Cover art found" if tex else "No cover art found: add it on the Artwork page")
+        self.summary_row.set_subtitle("Cover art found" if tex else "No cover art found: add it on the Album page")
         self.found_group.set_visible(True)
         self.online_group.set_visible(True)
         self._set_looking_up(False)

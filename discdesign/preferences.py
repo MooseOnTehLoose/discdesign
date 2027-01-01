@@ -58,7 +58,7 @@ class Preferences(Adw.Window):
                 ("style", "New Project Style", "applications-graphics-symbolic", self._style),
                 ("printing", "Printing", "printer-symbolic", self._printing),
                 ("labels", "Disc Labels", "view-paged-symbolic", self._labels),
-                ("discs", "Printable Discs", "media-optical-symbolic", self._discs),
+                ("discs", "Disc", "media-optical-symbolic", self._discs),
                 ("cutting", "Cutting", "edit-cut-symbolic", self._cutting),
                 ("burning", "Burning", "media-record-symbolic", self._burning),
                 ("lookup", "Online Lookup", "network-workgroup-symbolic", self._lookup)):
@@ -486,21 +486,55 @@ class Preferences(Adw.Window):
         if cur and cur not in [k for k, _ in options]:
             options.append((cur, f"{cur} (not found)"))
         self.combo(g, "Printer", options, lambda: getattr(AppSettings.load(), f"printer_{job}"),
-                   lambda v: (self.save(**{f"printer_{job}": v}), self.win._refresh_printer_rows()))
+                   lambda v: (self.save(**{f"printer_{job}": v}), self.win._refresh_printer_rows(),
+                              paper_rows()))
+        rows = []
+        for kind, title in (("MediaType", "Paper Type"), ("InputSlot", "Paper Source")):
+            if job in self.win.DUPLEX_PREFS:
+                row = self._add(g, Adw.ComboRow(title=title))
+                row.connect("notify::selected", lambda r, _p, k=kind: chosen(r, k))
+                rows.append((kind, row))
+        busy = [False]
+
+        def chosen(row, kind):
+            choices = self.win.paper_choices(job, kind)
+            if not busy[0] and row.get_selected() < len(choices):
+                self.win.set_paper(job, kind, choices[row.get_selected()][0])
+                self.win._refresh_paper_rows()
+
+        def paper_rows():
+            """What the chosen printer offers."""
+            busy[0] = True
+            for kind, row in rows:
+                choices = self.win.paper_choices(job, kind)
+                row.set_visible(bool(choices))
+                row.set_model(Gtk.StringList.new([n for _, n in choices]))
+                keys, now = [k for k, _ in choices], self.win.paper_options(job).get(kind, "")
+                row.set_selected(keys.index(now) if now in keys else 0)
+            busy[0] = False
+        self._loaders.append(paper_rows)
 
     def _printing(self, page):
         from .gui import PAPERS
         o = lambda field, scale=1: self._bound("o", field, scale)  # noqa: E731
-        g = self.group(page, "Inserts", "Booklets, cards and tray cards. " + self.BOTH)
-        self._printer_row(g, "inserts")
-        self.combo(g, "Paper", PAPERS, *o("paper"))
+        for job, title, text, attr in (
+                ("front", "Booklet and Front", "Booklets, front cards and slim inserts. ", "auto_duplex"),
+                ("tray", "Tray Card", "", "auto_duplex_tray")):
+            g = self.group(page, title, text + self.BOTH)
+            self._printer_row(g, job)
+            if job == "front":
+                self.combo(g, "Paper Size", PAPERS, *o("paper"))
+            else:
+                self.combo(g, "Paper Size", PAPERS, lambda: self.out.tray_paper or self.out.paper,
+                           lambda v: self.edit_out(lambda x: setattr(x, "tray_paper", v)))
+            self.switch(g, "Print Both Sides Automatically", lambda a=attr: getattr(AppSettings.load(), a),
+                        lambda v, a=attr, j=job: (self.save(**{a: v}), self.win._duplex_rows[j].set_active(v)),
+                        "On printers that turn the sheet over themselves")
+        g = self.group(page, "Sheets")
         self.switch(g, "Registration Marks", *o("cut_marks"), "To cut the sheets out on a Silhouette Cameo")
         self.switch(g, "Crop Marks", *o("crop_marks"), "When there are no registration marks")
         self.spin(g, "Bleed", 0, 6, 0.5, 1, *o("bleed_mm"), "Millimetres of artwork past the cut line")
-        g = self.group(page, "Two-Sided")
-        self.switch(g, "Print Both Sides Automatically", lambda: AppSettings.load().auto_duplex,
-                    lambda v: (self.save(auto_duplex=v), self.win.auto_duplex_row.set_active(v)),
-                    "On printers that turn the sheet over themselves")
+        g = self.group(page, "Two-Sided by Hand")
         self.switch(g, "Rotate Booklet Inside 180°", *o("inside_rotate_180"), "By hand, if the inside comes out upside down")
         self.switch(g, "Rotate Card Backs 180°", *o("card_back_rotate_180"), "By hand, if card backs come out upside down")
 

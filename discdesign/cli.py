@@ -20,7 +20,7 @@ import sys
 import time
 from pathlib import Path
 
-from .model import Project, fmt_time
+from .model import BOOKLET_SIZES, Project, fmt_time
 from .render import (DISC_INNER_RANGE, DISC_OUTER_RANGE, DISC_TYPES, PIECES, apply_disc_type,
                      calibration_page, disc_test_page, duplex_test, render_disc_pdf, render_pdf)
 
@@ -166,7 +166,10 @@ def main(argv=None):
                    help="extra CUPS option for --print, e.g. MediaType=Com.canon.mtglossy (repeatable)")
     r.add_argument("--pieces", nargs="+", choices=list(PIECES),
                    help="which pieces to print (default: those saved in the project)")
-    r.add_argument("--paper", choices=["letter", "a4"])
+    r.add_argument("--paper", choices=["letter", "a4"], help="paper size of every sheet")
+    r.add_argument("--tray-paper", choices=["letter", "a4"],
+                   help="the tray card's own paper size (it then never shares a sheet with the front card)")
+    r.add_argument("--booklet-pages", type=int, choices=BOOKLET_SIZES, help="pages of the folded booklet")
     r.add_argument("--single-front", action="store_true",
                    help="120 mm front card instead of a folded booklet")
     r.add_argument("--single-back", action="store_true",
@@ -197,6 +200,7 @@ def main(argv=None):
     ct.add_argument("--device", help="Cameo Bluetooth name or address (default: saved, or the first found)")
     ct.add_argument("--single-front", action="store_true")
     ct.add_argument("--paper", choices=["letter", "a4"])
+    ct.add_argument("--tray-paper", choices=["letter", "a4"])
     ct.add_argument("--pieces", nargs="+", choices=list(PIECES))
     ct.add_argument("--force", type=int, help="blade force 1-33 (default 20, card stock)")
     ct.add_argument("--speed", type=int, help="blade speed 1-30 (default 4)")
@@ -381,7 +385,12 @@ def main(argv=None):
             projs.append(proj)
         o = projs[0].output  # shared by every album in the batch
         if args.paper:
-            o.paper = args.paper
+            o.paper, o.tray_paper = args.paper, ""
+        if args.tray_paper:
+            o.tray_paper = args.tray_paper
+        if args.booklet_pages:
+            for p in projs:
+                p.booklet_pages = args.booklet_pages
         if args.single_front or args.single_back:
             o.standard_front = "single"
         if args.single_back:
@@ -404,13 +413,22 @@ def main(argv=None):
             print("give -o FILE.pdf, --print, or both", file=sys.stderr)
             return 2
         import io
+        keys = args.pieces or o.pieces
+        sizes = {o.tray_paper or o.paper if k == "standard_tray" else o.paper
+                 for k in keys if k in ("standard_front", "standard_tray", "slim")} or {o.paper}
+        if "disc_labels" in keys:
+            sizes.add("letter")         # Avery sheets
+        if args.print_to is not None and len(sizes) > 1:
+            print("these pieces are on different paper sizes: print them one at a time with --pieces",
+                  file=sys.stderr)
+            return 2
         buf, pages = io.BytesIO(), []
         render_pdf(projs, buf, pieces=args.pieces, outlines=args.outlines, pages=pages)
         if args.output:
             Path(args.output).write_bytes(buf.getvalue())
             print(f"Wrote {args.output}")
         if args.print_to is not None:
-            media = "iso_a4_210x297mm" if o.paper == "a4" else "na_letter_8.5x11in"
+            media = "iso_a4_210x297mm" if "a4" in sizes else "na_letter_8.5x11in"
             return _print_sheets(buf.getvalue(), pages, " + ".join(p.title or "CD insert" for p in projs),
                                  args.print_to, [f"media={media}"] + args.lp_option)
         return 0
@@ -618,7 +636,9 @@ def main(argv=None):
         projs = [_load(src)[0] for src in args.source]
         o = projs[0].output
         if args.paper:
-            o.paper = args.paper
+            o.paper, o.tray_paper = args.paper, ""
+        if args.tray_paper:
+            o.tray_paper = args.tray_paper
         if args.single_front:
             o.standard_front = "single"
         st = CutSettings.from_output(o)
